@@ -1750,20 +1750,30 @@ class Device:
         product = product_from_id(self.product_id)
         if product is None or not product.manual_preset_count or not isinstance(self.client, Client):
             return None
+        if not self._classic_power_state_known():
+            return None
         if not await self._async_prepare_command(classic_power_only=True):
             return False
         if self._uses_wifi_protocol() or self._uses_spp_protocol():
             return None
-        # Preserve the existing first-on colour fallback for a confirmed
-        # zeroed Manual bank. Unknown channels aren't a zeroed bank.
-        if (
-            self.values.get("mode") == "manual"
-            and not self.master_brightness()
-            and all(self._control_readback_revision[channel] for channel in self.numbers())
-        ):
+        # A notification during connection setup may have changed the bank.
+        if not self._classic_power_state_known():
             return None
         self.cancel_channel_mode_restore()
         return await self._async_set_switch_prepared("led_on_off", True)
+
+    def _classic_power_state_known(self) -> bool:
+        """Only bypass readback when power alone can resume known output."""
+        if not self._control_readback_revision["mode"]:
+            return False
+        mode = self.values.get("mode")
+        if mode in ("automatic", "professional"):
+            return True
+        return (
+            mode == "manual"
+            and all(self._control_readback_revision[channel] for channel in self.numbers())
+            and self.master_brightness() > 0
+        )
 
     @serialized_device_command
     async def async_set_switch(self, attr: str, value: bool) -> bool:

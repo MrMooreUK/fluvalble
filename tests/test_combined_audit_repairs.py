@@ -20,11 +20,7 @@ from tests.test_client import _make_client
 ROUTES = [("classic", 328), ("facebd", 532), ("spp", 545)]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("product", [281, 305, 328])
-async def test_plain_classic_power_on_does_not_need_initial_state(product):
-    from homeassistant.exceptions import HomeAssistantError
-
+def _classic_power_fixture(product):
     from custom_components.fluvalble.core.client import LEGACY_COMMAND_WRITE_UUIDS
     from custom_components.fluvalble.light import FluvalLight
 
@@ -39,11 +35,26 @@ async def test_plain_classic_power_on_does_not_need_initial_state(product):
     client.init_write_uuid = client.command_write_uuid
     client.ready_callback = device._async_on_client_ready
     client.state_ready_callback = device._async_on_client_state_ready
+    client.update_callback = device.decode_update_packet
     client.ping = MagicMock()
     client._wait_for_command_gap = AsyncMock()
     client._write_packet = AsyncMock()
     client.request_state = AsyncMock(return_value=False)
-    light = FluvalLight(device, "light")
+    return device, client, FluvalLight(device, "light")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("product", [281, 305, 328])
+@pytest.mark.parametrize("mode", ["manual", "automatic", "professional"])
+async def test_plain_classic_power_on_with_known_output_does_not_need_initial_state(product, mode):
+    from homeassistant.exceptions import HomeAssistantError
+
+    device, client, light = _classic_power_fixture(product)
+    if mode == "manual":
+        assert client._dispatch_update(_old_manual_status([200] * len(device.numbers()), flags=0))
+    else:
+        device.values["mode"] = mode
+        device._control_readback_revision["mode"] += 1
 
     await light.async_turn_on()
 
@@ -56,6 +67,39 @@ async def test_plain_classic_power_on_does_not_need_initial_state(product):
         await light.async_turn_on(rgb_color=(0, 255, 0))
     assert client.request_state.await_count == 2
     assert client._write_packet.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["unknown", "zero", "became_zero", "unconfirmed_schedule"])
+async def test_plain_classic_power_on_keeps_default_colour_for_zero_readback(initial):
+    device, client, light = _classic_power_fixture(328)
+    zero = _old_manual_status([0] * len(device.numbers()), flags=0)
+    if initial == "zero":
+        assert client._dispatch_update(zero)
+    elif initial == "became_zero":
+        assert client._dispatch_update(_old_manual_status([200] * len(device.numbers()), flags=0))
+        original_ready = client.ready_callback
+
+        async def ready():
+            await original_ready()
+            assert client._dispatch_update(zero)
+
+        client.ready_callback = ready
+    elif initial == "unconfirmed_schedule":
+        device.values["mode"] = "automatic"
+
+    async def read(**_):
+        # The initial read must happen before any power or channel write.
+        assert [call.args[1][:2] for call in client._write_packet.await_args_list] == [b"\x68\x0e"]
+        return client._dispatch_update(zero)
+
+    client.request_state = AsyncMock(side_effect=read)
+    await light.async_turn_on()
+
+    client.request_state.assert_awaited_once()
+    assert b"\x68\x04" in [call.args[1][:2] for call in client._write_packet.await_args_list]
+    assert device.values["led_on_off"]
+    assert any(device.values[channel] for channel in device.numbers())
 
 
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():

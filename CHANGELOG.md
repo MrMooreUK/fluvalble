@@ -9,8 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Serialize BLE disconnect and reconnect, and avoid waiting for full startup
-  readback before plain power-on on known classic fixtures.
+- Serialize BLE disconnect and reconnect. On classic fixtures, skip the
+  initial readback for plain power-on only when a nonzero Manual bank or
+  scheduled mode is already confirmed.
 - Accept matching FACEBD/SPP readback without a fixed delay, and give
   user commands priority over periodic MQTT reads.
 
