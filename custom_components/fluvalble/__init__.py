@@ -279,13 +279,17 @@ PLATFORMS: list[Platform] = [
 ]
 
 
-def _migrate_connection_window(hass: HomeAssistant, entry: FluvalConfigEntry) -> int:
-    """Replace legacy unlimited connections without touching fixture settings."""
+def _connection_window(entry: FluvalConfigEntry) -> int:
+    """Resolve the BLE connection policy independently of the stored idle duration."""
+    from .core import CONF_CONNECTION_MODE, CONNECTION_AFTER_USE, CONNECTION_PERSISTENT
+
+    mode = entry.options.get(CONF_CONNECTION_MODE)
+    if mode == CONNECTION_AFTER_USE:
+        return -1
+    if mode == CONNECTION_PERSISTENT:
+        return 0
     active_time = entry.options.get(CONF_ACTIVE_TIME, DEFAULT_ACTIVE_TIME)
-    if active_time == 0:
-        active_time = DEFAULT_ACTIVE_TIME
-        hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_ACTIVE_TIME: active_time})
-    return active_time
+    return active_time if type(active_time) is int and 30 <= active_time <= 600 else DEFAULT_ACTIVE_TIME
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
@@ -320,7 +324,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> bo
     if entry.unique_id != desired_unique_id:
         hass.config_entries.async_update_entry(entry, unique_id=desired_unique_id)
 
-    active_time = _migrate_connection_window(hass, entry)
+    active_time = _connection_window(entry)
     _migrate_legacy_registry_entries(hass, entry, mac)
     _sync_connection_diagnostic_registry_entries(hass, entry)
     _cleanup_duplicate_devices(hass, entry, mac)

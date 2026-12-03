@@ -228,6 +228,7 @@ class Device:
         self._clock_sync_started = False
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
+        self._queued_transactions = 0
         self._command_transaction_owner: asyncio.Task[Any] | None = None
         self._command_transaction_depth = 0
         self._command_generation = 0
@@ -276,7 +277,18 @@ class Device:
                 self._command_transaction_depth -= 1
             return
 
-        await self._command_transaction_lock.acquire()
+        self._queued_transactions += 1
+        try:
+            await self._command_transaction_lock.acquire()
+        except asyncio.CancelledError:
+            if self._queued_transactions == 1 and not self._command_transaction_lock.locked():
+                # Cancellation won the handoff. The previous owner left the
+                # BLE link open for this operation, so it is ours to release.
+                async with self._command_transaction_lock:
+                    await self._disconnect_after_use()
+            raise
+        finally:
+            self._queued_transactions -= 1
         self._command_transaction_owner = task
         self._command_transaction_depth = 1
         if supersede_transition:
@@ -284,9 +296,18 @@ class Device:
         try:
             yield
         finally:
-            self._command_transaction_depth = 0
-            self._command_transaction_owner = None
-            self._command_transaction_lock.release()
+            try:
+                if not self._queued_transactions:
+                    await self._disconnect_after_use()
+            finally:
+                self._command_transaction_depth = 0
+                self._command_transaction_owner = None
+                self._command_transaction_lock.release()
+
+    async def _disconnect_after_use(self) -> None:
+        """Release an on-demand BLE link while holding the transaction lock."""
+        if self._active_time < 0 and isinstance(self.client, Client):
+            await self.client.disconnect()
 
     def touch_seen(self, *, rssi: int | None = None, notify: bool = True) -> None:
         """Record successful advertisement, connection, or command activity."""
@@ -2142,7 +2163,7 @@ class Device:
         mode_revision = self._control_readback_revision["mode"]
         ok = (
             await client.ensure_connected(classic_power_only=True)
-            if classic_power_only and isinstance(client, Client)
+            if classic_power_only and self._active_time >= 0 and isinstance(client, Client)
             else await client.ensure_connected()
         )
         if not ok:

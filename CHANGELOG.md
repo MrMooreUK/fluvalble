@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Per-fixture BLE connection modes: disconnect when idle (unchanged default),
+  disconnect after use, or keep connected.
+
 ### Fixed
 
 - Serialize BLE disconnect and reconnect. On classic fixtures, skip the

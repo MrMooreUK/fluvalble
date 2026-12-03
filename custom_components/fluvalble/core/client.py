@@ -149,7 +149,7 @@ class Client:
         self.last_confirmed_state: dict[int, object] = {}
         self.last_verification_mismatches: dict[int, dict[str, object]] = {}
         self.last_command_at = 0.0
-        self.connect_task = asyncio.create_task(self._connect())
+        self.connect_task = None if self._active_time < 0 else asyncio.create_task(self._connect())
 
     @property
     def spp_transport(self) -> bool:
@@ -393,6 +393,8 @@ class Client:
         # Wake the heartbeat so it stops using the disconnected client.
         if self.ping_future:
             self.ping_future.cancel()
+        if self._active_time == 0:
+            self.ping()
 
     async def ensure_connected(self, *, classic_power_only: bool = False) -> bool:
         """Connect far enough to resolve the live GATT profile."""
@@ -406,7 +408,7 @@ class Client:
             if ready:
                 if classic_power_only and not self.raw_facebd:
                     # Reserve the existing idle window for the imminent write.
-                    self.ping_time = time.time() + self._active_time
+                    self._extend_idle_window()
                 return True
             await self._discard_unready_session(client)
             return False
@@ -424,9 +426,14 @@ class Client:
             self.status_callback(False)
         return False
 
+    def _extend_idle_window(self) -> None:
+        self.ping_time = float("inf") if self._active_time == 0 else time.time() + self._active_time
+
     def ping(self):
         """Start the ping task to periodically talk to the Fluval."""
-        self.ping_time = time.time() + self._active_time
+        if self._stopping or self._active_time < 0:
+            return
+        self._extend_idle_window()
 
         if not self.ping_task:
             self.ping_task = asyncio.create_task(self._ping_loop())
@@ -555,7 +562,7 @@ class Client:
         finally:
             if not connected and self.client is not None:
                 await self._discard_unready_session(self.client)
-            if not self._stopping and connected:
+            if not self._stopping and (connected or self._active_time == 0):
                 self.ping()
 
     async def _discard_unready_session(self, client: BleakClient) -> None:

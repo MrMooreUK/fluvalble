@@ -197,8 +197,14 @@ Newer transport families retain their existing device-reported behaviour.
 ### Integration options
 
 Open the integration's **Configure** dialog to adjust its BLE connection behavior.
-The **Active connection window** accepts `30`–`600` seconds, default `120`.
-Home Assistant releases an idle connection so Fluval Connect can connect.
+Choose a **Bluetooth connection mode**:
+
+- **Disconnect when idle** (default): keep the link warm for 30–600 seconds,
+  default 120, after the last command.
+- **Disconnect after use**: release Bluetooth after the last queued Home Assistant
+  operation and its readback finish. Home Assistant connects on demand.
+- **Keep connected**: keep the link open and reconnect if it drops. Fluval Connect
+  may be unable to connect while Home Assistant holds the link.
 
 The **Keep-alive interval** accepts `5`–`60` seconds, default `10`. It controls
 how often Home Assistant reads from a fixture while the active connection window

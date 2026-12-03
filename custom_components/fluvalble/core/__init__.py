@@ -6,6 +6,10 @@ CONFIG_ENTRY_VERSION = 2
 # Options flow keys / defaults
 CONF_PING_INTERVAL = "ping_interval"
 CONF_ACTIVE_TIME = "active_time"
+CONF_CONNECTION_MODE = "connection_mode"
+CONNECTION_IDLE = "idle"
+CONNECTION_AFTER_USE = "after_use"
+CONNECTION_PERSISTENT = "persistent"
 CONF_LAMP_PROFILE = "lamp_profile"
 CONF_RESTORE_PREVIOUS_MODE = "restore_previous_mode"
 DEFAULT_PING_INTERVAL = 10  # seconds between keep-alive reads

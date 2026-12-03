@@ -840,16 +840,17 @@ def test_finite_disconnect_does_not_reconnect_until_demand():
     create_task.assert_not_called()
 
 
-def test_finite_heartbeat_reconnects_once_after_command_releases():
-    asyncio.run(_async_test_finite_heartbeat_reconnects_once_after_command_releases())
+@pytest.mark.parametrize("active_time", [120, 0])
+def test_heartbeat_reconnects_once_after_command_releases(active_time):
+    asyncio.run(_async_test_heartbeat_reconnects_once_after_command_releases(active_time))
 
 
-async def _async_test_finite_heartbeat_reconnects_once_after_command_releases():
-    client = _make_client(active_time=120, ping_interval=60)
+async def _async_test_heartbeat_reconnects_once_after_command_releases(active_time):
+    client = _make_client(active_time=active_time, ping_interval=60)
     client.request_state = AsyncMock(return_value=True)
     client.connect_task = None
     client.wake_read_uuid = "wake"
-    client.ping_time = time.time() + 120
+    client._extend_idle_window()
     old = SimpleNamespace(
         is_connected=True,
         read_gatt_char=AsyncMock(return_value=b""),
@@ -905,8 +906,9 @@ def test_stale_disconnect_callback_cannot_clear_new_connection():
     assert client.client is current
 
 
-def test_final_stop_prevents_disconnect_callback_from_reconnecting():
-    client = _make_client(active_time=120)
+@pytest.mark.parametrize("active_time", [120, 0])
+def test_final_stop_prevents_disconnect_callback_from_reconnecting(active_time):
+    client = _make_client(active_time=active_time)
     client.connect_task = None
     connected = MagicMock()
     client.client = connected
@@ -919,15 +921,21 @@ def test_final_stop_prevents_disconnect_callback_from_reconnecting():
     create_task.assert_not_called()
 
 
-def test_connection_uses_finite_idle_deadline():
-    client = _make_client(active_time=120)
+@pytest.mark.parametrize("active_time", [120, 0, -1])
+def test_connection_policy_controls_heartbeat_and_idle_deadline(active_time):
+    client = _make_client(active_time=active_time)
     with patch(
         "custom_components.fluvalble.core.client.asyncio.create_task",
         side_effect=lambda coro: _FakeTask(coro),
     ):
         client.ping()
 
-    assert time.time() < client.ping_time <= time.time() + 120
+    if active_time == 0:
+        assert client.ping_time == float("inf")
+    elif active_time < 0:
+        assert client.ping_task is None
+    else:
+        assert time.time() < client.ping_time <= time.time() + 120
 
 
 def test_disconnect_is_reusable_but_stop_is_final():

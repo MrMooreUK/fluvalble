@@ -170,18 +170,21 @@ async def _async_test_legacy_options_listener_reloads_once():
     reload_entry.assert_awaited_once_with("entry_1")
 
 
-@pytest.mark.parametrize("old, expected", [(0, 120), (30, 30), (600, 600)])
-def test_connection_window_migration_preserves_other_options(old, expected):
-    from custom_components.fluvalble import _migrate_connection_window
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, 120),
+        ({"active_time": 0}, 120),
+        ({"active_time": 30}, 30),
+        ({"connection_mode": "idle", "active_time": 600}, 600),
+        ({"connection_mode": "after_use", "active_time": 120}, -1),
+        ({"connection_mode": "persistent", "active_time": 120}, 0),
+    ],
+)
+def test_connection_window_requires_explicit_mode_for_new_policies(options, expected):
+    from custom_components.fluvalble import _connection_window
 
-    entry = SimpleNamespace(options={"active_time": old, "lamp_profile": "aquasky"})
-    update = MagicMock()
-    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=update))
-    assert _migrate_connection_window(hass, entry) == expected
-    if old == 0:
-        update.assert_called_once_with(entry, options={"active_time": 120, "lamp_profile": "aquasky"})
-    else:
-        update.assert_not_called()
+    assert _connection_window(SimpleNamespace(options=options)) == expected
 
 
 def test_setup_does_not_load_retired_cards():
