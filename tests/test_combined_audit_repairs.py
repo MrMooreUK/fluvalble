@@ -20,6 +20,44 @@ from tests.test_client import _make_client
 ROUTES = [("classic", 328), ("facebd", 532), ("spp", 545)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("product", [281, 305, 328])
+async def test_plain_classic_power_on_does_not_need_initial_state(product):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.fluvalble.core.client import LEGACY_COMMAND_WRITE_UUIDS
+    from custom_components.fluvalble.light import FluvalLight
+
+    device = make_device(product, "classic")
+    device._async_prepare_command = type(device)._async_prepare_command.__get__(device)
+    device._async_ensure_client = AsyncMock(return_value=True)
+    device.values.update(mode="manual", led_on_off=False)
+    client = _make_client()
+    device.client = client
+    client.client = SimpleNamespace(is_connected=True)
+    client.command_write_uuid = LEGACY_COMMAND_WRITE_UUIDS[0]
+    client.init_write_uuid = client.command_write_uuid
+    client.ready_callback = device._async_on_client_ready
+    client.state_ready_callback = device._async_on_client_state_ready
+    client.ping = MagicMock()
+    client._wait_for_command_gap = AsyncMock()
+    client._write_packet = AsyncMock()
+    client.request_state = AsyncMock(return_value=False)
+    light = FluvalLight(device, "light")
+
+    await light.async_turn_on()
+
+    assert [call.args[1][:2] for call in client._write_packet.await_args_list] == [b"\x68\x0e", b"\x68\x03"]
+    assert device.values["led_on_off"]
+    client.request_state.assert_not_awaited()
+    assert not client._session_initialized
+    # Explicit colour still requires a valid bank on the same link.
+    with pytest.raises(HomeAssistantError, match="Initial fixture state was not received"):
+        await light.async_turn_on(rgb_color=(0, 255, 0))
+    assert client.request_state.await_count == 2
+    assert client._write_packet.await_count == 2
+
+
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
     from custom_components.fluvalble.core.client import MAX_CLASSIC_RECEIVE_BUFFER
     from custom_components.fluvalble.core.encryption import encrypt

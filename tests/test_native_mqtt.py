@@ -263,6 +263,37 @@ async def test_poll_recovers_immediately_on_broker_reconnect(broker, unexpected_
         await c.stop()
 
 
+@pytest.mark.asyncio
+async def test_user_write_does_not_wait_for_unanswered_mqtt_poll(broker, monkeypatch):
+    from custom_components.fluvalble.core import mqtt_client
+
+    monkeypatch.setattr(mqtt_client, "STATE_TIMEOUT", 3)
+    c = client()
+    original_publish = broker.async_publish.side_effect
+    polling = asyncio.Event()
+    published = []
+
+    async def publish(hass, topic, payload, **kwargs):
+        kind = payload.split(";")[1]
+        published.append(kind)
+        if len(published) == 1:
+            polling.set()
+            return
+        await original_publish(hass, topic, payload, **kwargs)
+
+    try:
+        assert await c.ensure_connected()
+        broker.async_publish.side_effect = publish
+        c._broker_status(True)
+        await asyncio.wait_for(polling.wait(), 1)
+        assert await asyncio.wait_for(c.send_now(protocol.wifi_switch_packet(False), expected_state={104: False}), 0.5)
+        assert published == ["type:property_get", "type:property_set", "type:property_get"]
+        assert c.last_write_verified
+        assert not c._monitor.done()
+    finally:
+        await c.stop()
+
+
 def test_topic_matches_apk_not_ble_address():
     assert native_topic(WIFI_MAC) == "cyd/dev/Fluval/Fluval-532/AABBCCDDEE02"
 

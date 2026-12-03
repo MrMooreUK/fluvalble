@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Serialize BLE disconnect and reconnect, and avoid waiting for full startup
+  readback before plain power-on on known classic fixtures.
+- Accept matching FACEBD/SPP readback without a fixed delay, and give
+  user commands priority over periodic MQTT reads.
+
 ## [0.0.18] — 2026-11-24
 
 ### Added

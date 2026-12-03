@@ -134,6 +134,8 @@ class Client:
         self._initialization_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
         self._session_initialized = False
+        self._classic_primed = False
+        self._classic_read_sent = False
         self._state_update_event = asyncio.Event()
         self._state_fragment_event = asyncio.Event()
         self._observed_state: dict[int, object] = {}
@@ -302,6 +304,8 @@ class Client:
             stale_client = self.client
             self.client = None
             self._session_initialized = False
+            self._classic_primed = False
+            self._classic_read_sent = False
             if stale_client is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(stale_client.disconnect(), timeout=5)
@@ -363,6 +367,8 @@ class Client:
 
         self.client = None
         self._session_initialized = False
+        self._classic_primed = False
+        self._classic_read_sent = False
         self.receive_buffer = b""
         self.raw_receive_buffer = b""
         if self.status_callback:
@@ -372,11 +378,19 @@ class Client:
         if self.ping_future:
             self.ping_future.cancel()
 
-    async def ensure_connected(self) -> bool:
+    async def ensure_connected(self, *, classic_power_only: bool = False) -> bool:
         """Connect far enough to resolve the live GATT profile."""
         try:
             client = await self._ensure_client()
-            if await self._initialize_session(client):
+            ready = (
+                await self._initialize_session(client, classic_power_only=True)
+                if classic_power_only
+                else await self._initialize_session(client)
+            )
+            if ready:
+                if classic_power_only and not self.raw_facebd:
+                    # Reserve the existing idle window for the imminent write.
+                    self.ping_time = time.time() + self._active_time
                 return True
             await self._discard_unready_session(client)
             return False
@@ -416,6 +430,8 @@ class Client:
             return False
         updated = bool(self.update_callback(bytes(data)))
         if updated:
+            if not self.raw_facebd and self._classic_read_sent and data[:2] == protocol.OLD_READ_PARAMS:
+                self._session_initialized = True
             self._state_update_event.set()
             self._state_fragment_event.set()
         return updated
@@ -495,7 +511,7 @@ class Client:
         connected = False
         try:
             client = await self._ensure_client()
-            connected = await self._initialize_session(client)
+            connected = await self._initialize_session(client, background=True)
             if not connected:
                 await self._discard_unready_session(client)
         except (TimeoutError, BleakError) as err:
@@ -518,7 +534,9 @@ class Client:
             if self.client is client and not self._session_initialized:
                 await self._safe_disconnect()
 
-    async def _initialize_session(self, client: BleakClient) -> bool:
+    async def _initialize_session(
+        self, client: BleakClient, *, classic_power_only: bool = False, background: bool = False
+    ) -> bool:
         """Run the APK initialization once for every physical GATT session."""
         async with self._initialization_lock:
             current_client = self.client
@@ -529,12 +547,35 @@ class Client:
             if self._session_initialized:
                 return True
 
-            if self.wake_read_uuid:
-                with contextlib.suppress(BleakError):
-                    await current_client.read_gatt_char(self.wake_read_uuid)
+            classic = not self.raw_facebd and self.command_write_uuid in LEGACY_COMMAND_WRITE_UUIDS
+            if not classic or not self._classic_primed:
+                if self.wake_read_uuid:
+                    with contextlib.suppress(BleakError):
+                        await current_client.read_gatt_char(self.wake_read_uuid)
+                if self.ready_callback:
+                    await self.ready_callback()
+                current_client = self.client
+                if current_client is None or not current_client.is_connected or current_client is not client:
+                    return False
+                if classic:
+                    self._classic_primed = True
+                    if self.state_ready_callback:
+                        await self.state_ready_callback({})
 
-            if self.ready_callback:
-                await self.ready_callback()
+            if classic and (classic_power_only or background):
+                # A plain power packet does not depend on mode or channel state.
+                # Preserve classic background discovery without holding up power.
+                if background and not self._classic_read_sent and self.init_write_uuid:
+                    async with self._command_lock:
+                        await self._wait_for_command_gap()
+                        self._classic_read_sent = True
+                        try:
+                            await self._write_packet(self.init_write_uuid, protocol.old_read_params_packet())
+                        except BaseException:
+                            self._classic_read_sent = False
+                            raise
+                        self.last_command_at = time.time()
+                return True
 
             # Startup can cross a busy BLE proxy. Keep normal verification
             # short, but allow a separate initialization budget and one retry.
@@ -557,7 +598,7 @@ class Client:
                 self.last_error = "Initial fixture state was not received"
                 return False
 
-            if self.state_ready_callback:
+            if self.state_ready_callback and not classic:
                 await self.state_ready_callback(dict(self._observed_state))
 
             self._session_initialized = True
@@ -584,7 +625,7 @@ class Client:
                 # finished its failure handling, within the finite idle window.
                 async with self._command_lock:
                     client = await self._ensure_client()
-                if not await self._initialize_session(client):
+                if not await self._initialize_session(client, background=True):
                     await self._discard_unready_session(client)
                     raise BleakError("Fluval BLE session initialization failed")
 
@@ -812,10 +853,12 @@ class Client:
 
                 self.last_command_at = time.time()
                 if verify and self.raw_facebd and expected_state:
-                    await asyncio.sleep(POST_WRITE_STATE_DELAY)
-                    self.last_write_verified = bool(
-                        self._state_update_event.is_set() and self._state_matches(expected_state)
-                    )
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(POST_WRITE_STATE_DELAY):
+                            while not (self._state_update_event.is_set() and self._state_matches(expected_state)):
+                                self._state_update_event.clear()
+                                await self._state_update_event.wait()
+                            self.last_write_verified = True
                     if not self.last_write_verified:
                         self.last_write_verified = await self.request_state(expected_state)
 
@@ -845,16 +888,19 @@ class Client:
 
     async def _safe_disconnect(self):
         """Disconnect the underlying BLE client without masking the original error."""
-        client = self.client
-        self.client = None
-        self._session_initialized = False
-        self.receive_buffer = b""
-        self.raw_receive_buffer = b""
-        if client:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(client.disconnect(), timeout=5)
-        if self.status_callback:
-            self.status_callback(False)
+        async with self._connection_lock:
+            client = self.client
+            self.client = None
+            self._session_initialized = False
+            self._classic_primed = False
+            self._classic_read_sent = False
+            self.receive_buffer = b""
+            self.raw_receive_buffer = b""
+            if client:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(client.disconnect(), timeout=5)
+            if self.status_callback:
+                self.status_callback(False)
 
     async def disconnect(self):
         """Disconnect from the Fluval while keeping this client reusable."""

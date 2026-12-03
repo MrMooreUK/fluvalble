@@ -143,6 +143,13 @@ class FluvalLight(FluvalEntity, LightEntity):
 
     async def _async_turn_on(self, **kwargs) -> None:
         """Apply one complete turn-on transaction."""
+        if not any(key in kwargs for key in (ATTR_BRIGHTNESS, ATTR_EFFECT, ATTR_RGB_COLOR)):
+            powered = await self.device.async_try_classic_power_on()
+            if powered is not None:
+                if not powered:
+                    self._raise_command_error()
+                self.internal_update()
+                return
         if not await self.device._async_prepare_command():
             self._raise_command_error()
         requested_effect = kwargs.get(ATTR_EFFECT)

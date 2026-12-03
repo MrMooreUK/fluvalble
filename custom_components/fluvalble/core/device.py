@@ -1745,6 +1745,27 @@ class Device:
         return hour * 60 + minute
 
     @serialized_device_command
+    async def async_try_classic_power_on(self) -> bool | None:
+        """Try state-independent power on a known classic fixture."""
+        product = product_from_id(self.product_id)
+        if product is None or not product.manual_preset_count or not isinstance(self.client, Client):
+            return None
+        if not await self._async_prepare_command(classic_power_only=True):
+            return False
+        if self._uses_wifi_protocol() or self._uses_spp_protocol():
+            return None
+        # Preserve the existing first-on colour fallback for a confirmed
+        # zeroed Manual bank. Unknown channels aren't a zeroed bank.
+        if (
+            self.values.get("mode") == "manual"
+            and not self.master_brightness()
+            and all(self._control_readback_revision[channel] for channel in self.numbers())
+        ):
+            return None
+        self.cancel_channel_mode_restore()
+        return await self._async_set_switch_prepared("led_on_off", True)
+
+    @serialized_device_command
     async def async_set_switch(self, attr: str, value: bool) -> bool:
         """Set switch values and send the updated state to the light."""
         self.cancel_channel_mode_restore()
@@ -1753,6 +1774,9 @@ class Device:
             _LOGGER.warning("Cannot set Fluval switch before BLE device is available")
             return False
 
+        return await self._async_set_switch_prepared(attr, value)
+
+    async def _async_set_switch_prepared(self, attr: str, value: bool) -> bool:
         readback_revision = self._control_readback_revision.get(attr, 0)
         effect_cleared = True
         if (
@@ -2099,14 +2123,18 @@ class Device:
 
         return self.facebd
 
-    async def _async_prepare_command(self, *, refresh_state: bool = False) -> bool:
+    async def _async_prepare_command(self, *, refresh_state: bool = False, classic_power_only: bool = False) -> bool:
         """Resolve the BLE device and connect far enough to know the protocol."""
         if not await self._async_ensure_client() or self.client is None:
             self._set_diagnostic_error("device_not_found", "BLE device is not available")
             return False
         client = self.client
         mode_revision = self._control_readback_revision["mode"]
-        ok = await client.ensure_connected()
+        ok = (
+            await client.ensure_connected(classic_power_only=True)
+            if classic_power_only and isinstance(client, Client)
+            else await client.ensure_connected()
+        )
         if not ok:
             self._set_diagnostic_error(
                 "connect_failed",
