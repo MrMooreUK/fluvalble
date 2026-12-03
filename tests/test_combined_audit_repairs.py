@@ -102,6 +102,84 @@ async def test_plain_classic_power_on_keeps_default_colour_for_zero_readback(ini
     assert any(device.values[channel] for channel in device.numbers())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_write", [False, True])
+async def test_late_classic_background_read_cannot_undo_power_on(during_write):
+    device, client, light = _classic_power_fixture(328)
+    device.register_update("light", light.internal_update)
+    off = _old_manual_status([200] * 4, flags=0)
+    assert client._dispatch_update(off)
+    assert await client._initialize_session(client.client, background=True)
+    power_revision = device._control_readback_revision["led_on_off"]
+
+    async def write(_, packet):
+        if during_write and packet == protocol.old_switch_packet(True):
+            client._dispatch_update(off)
+
+    client._write_packet.side_effect = write
+    await light.async_turn_on()
+    if not during_write:
+        # A damaged frame does not consume the outstanding read.
+        assert not client._dispatch_update(off[:-1])
+        client._dispatch_update(off)
+    assert device.values["led_on_off"] is True
+    assert light._attr_is_on is True
+    assert device._control_readback_revision["led_on_off"] == power_revision
+
+    # Read the fixture again, this time after the command. The same wire
+    # bytes must update power when they are no longer the pre-write reply.
+    async def fresh_read(_, packet):
+        assert packet == protocol.old_read_params_packet()
+        assert client._dispatch_update(off)
+
+    client._write_packet.side_effect = fresh_read
+    client.request_state = type(client).request_state.__get__(client)
+    assert await client.request_state()
+    assert device.values["led_on_off"] is False
+    assert light._attr_is_on is False
+    assert device._control_readback_revision["led_on_off"] == power_revision + 1
+
+
+@pytest.mark.asyncio
+async def test_fresh_classic_read_waits_until_superseded_snapshot_is_drained():
+    device, client, light = _classic_power_fixture(328)
+    off = _old_manual_status([200] * 4, flags=0)
+    assert client._dispatch_update(off)
+    assert await client._initialize_session(client.client, background=True)
+    await light.async_turn_on()
+    client.request_state = type(client).request_state.__get__(client)
+    prior_writes = client._write_packet.await_count
+    client._write_packet.side_effect = lambda *_: client._dispatch_update(off)
+    read = asyncio.create_task(client.request_state())
+    try:
+        await asyncio.sleep(0)
+        assert client._write_packet.await_count == prior_writes
+        assert not client._dispatch_update(off)
+        assert device.values["led_on_off"] is True
+        assert await asyncio.wait_for(read, 1)
+        assert device.values["led_on_off"] is False
+    finally:
+        if not read.done():
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_missing_superseded_classic_reply_retires_link_before_fresh_read():
+    _, client, light = _classic_power_fixture(328)
+    assert client._dispatch_update(_old_manual_status([200] * 4, flags=0))
+    assert await client._initialize_session(client.client, background=True)
+    await light.async_turn_on()
+    disconnect = client.client.disconnect = AsyncMock()
+    client.request_state = type(client).request_state.__get__(client)
+    prior_writes = client._write_packet.await_count
+    with patch("custom_components.fluvalble.core.client.STATE_NOTIFY_TIMEOUT", 0.01):
+        assert not await client.request_state()
+    assert client._write_packet.await_count == prior_writes
+    assert client.client is None
+    disconnect.assert_awaited_once()
+
+
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
     from custom_components.fluvalble.core.client import MAX_CLASSIC_RECEIVE_BUFFER
     from custom_components.fluvalble.core.encryption import encrypt

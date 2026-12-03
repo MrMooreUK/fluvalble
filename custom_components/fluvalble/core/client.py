@@ -136,6 +136,9 @@ class Client:
         self._session_initialized = False
         self._classic_primed = False
         self._classic_read_sent = False
+        self._classic_read_pending = False
+        self._classic_read_superseded = False
+        self._classic_read_drained = asyncio.Event()
         self._state_update_event = asyncio.Event()
         self._state_fragment_event = asyncio.Event()
         self._observed_state: dict[int, object] = {}
@@ -306,6 +309,11 @@ class Client:
             self._session_initialized = False
             self._classic_primed = False
             self._classic_read_sent = False
+            self._classic_read_pending = False
+            self._classic_read_superseded = False
+            self._classic_read_drained.set()
+            self.receive_buffer = b""
+            self.raw_receive_buffer = b""
             if stale_client is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(stale_client.disconnect(), timeout=5)
@@ -331,11 +339,16 @@ class Client:
                 raise BleakError("Fluval BLE client stopped while connecting")
 
             self.client = client
+
+            def notify_for_session(sender: BleakGATTCharacteristic, data: bytearray) -> None:
+                if self.client is client:
+                    self.notify_callback(sender, data)
+
             try:
                 await self._resolve_characteristics()
                 for uuid in self.notify_uuids:
                     with contextlib.suppress(BleakError):
-                        await client.start_notify(uuid, self.notify_callback)
+                        await client.start_notify(uuid, notify_for_session)
             except Exception:
                 self.client = None
                 with contextlib.suppress(Exception):
@@ -369,6 +382,9 @@ class Client:
         self._session_initialized = False
         self._classic_primed = False
         self._classic_read_sent = False
+        self._classic_read_pending = False
+        self._classic_read_superseded = False
+        self._classic_read_drained.set()
         self.receive_buffer = b""
         self.raw_receive_buffer = b""
         if self.status_callback:
@@ -417,6 +433,20 @@ class Client:
 
     def _dispatch_update(self, data: bytes) -> bool:
         """Decode an update and signal waiters only for valid state packets."""
+        if (
+            not self.raw_facebd
+            and self._classic_read_pending
+            and data[:2] == protocol.OLD_READ_PARAMS
+            and protocol.old_receive_frame_ready(data)
+        ):
+            self._classic_read_pending = False
+            self._classic_read_drained.set()
+            if self._classic_read_superseded:
+                # Classic replies have no request ID. Retire the one outstanding
+                # pre-write snapshot without applying it or satisfying a read
+                # waiter. The next complete report is eligible as usual.
+                self._classic_read_superseded = False
+                return False
         if self.raw_facebd:
             try:
                 decoded = protocol.decode_cbor_update(data)
@@ -532,7 +562,7 @@ class Client:
         """Release a failed initialization without closing a newer ready session."""
         async with self._initialization_lock:
             if self.client is client and not self._session_initialized:
-                await self._safe_disconnect()
+                await self._safe_disconnect(expected_client=client)
 
     async def _initialize_session(
         self, client: BleakClient, *, classic_power_only: bool = False, background: bool = False
@@ -569,10 +599,15 @@ class Client:
                     async with self._command_lock:
                         await self._wait_for_command_gap()
                         self._classic_read_sent = True
+                        self._classic_read_pending = True
+                        self._classic_read_drained.clear()
                         try:
                             await self._write_packet(self.init_write_uuid, protocol.old_read_params_packet())
                         except BaseException:
                             self._classic_read_sent = False
+                            self._classic_read_pending = False
+                            self._classic_read_superseded = False
+                            self._classic_read_drained.set()
                             raise
                         self.last_command_at = time.time()
                 return True
@@ -730,6 +765,18 @@ class Client:
     ) -> bool:
         """Read current controller state and optionally verify requested values."""
         client = await self._ensure_client()
+        if not self.raw_facebd and self._classic_read_superseded:
+            # Do not overlap a fresh read with an untagged pre-power reply.
+            # If it never arrives, retire the session before another read.
+            try:
+                async with asyncio.timeout(STATE_NOTIFY_TIMEOUT):
+                    await self._classic_read_drained.wait()
+            except TimeoutError:
+                await self._safe_disconnect(expected_client=client)
+                return False
+            current_client = self.client
+            if current_client is None or not current_client.is_connected or current_client is not client:
+                return False
         self._state_update_event.clear()
         self._state_fragment_event.clear()
         self._observed_state = {}
@@ -827,6 +874,14 @@ class Client:
                 target_uuid = self.command_write_uuid
                 if target_uuid is None:
                     raise BleakError("Fluval command characteristic is unavailable")
+                if (
+                    target_uuid in LEGACY_COMMAND_WRITE_UUIDS
+                    and self._classic_read_pending
+                    and data == protocol.old_switch_packet(True)
+                ):
+                    # Mark before awaiting GATT: the old reply can arrive
+                    # while the power write is still being sent.
+                    self._classic_read_superseded = True
                 wrote_target = False
                 for attempt in range(1, WRITE_RETRIES + 1):
                     try:
@@ -886,14 +941,19 @@ class Client:
             await self._safe_disconnect()
             return False
 
-    async def _safe_disconnect(self):
+    async def _safe_disconnect(self, *, expected_client: BleakClient | None = None):
         """Disconnect the underlying BLE client without masking the original error."""
         async with self._connection_lock:
             client = self.client
+            if expected_client is not None and client is not expected_client:
+                return
             self.client = None
             self._session_initialized = False
             self._classic_primed = False
             self._classic_read_sent = False
+            self._classic_read_pending = False
+            self._classic_read_superseded = False
+            self._classic_read_drained.set()
             self.receive_buffer = b""
             self.raw_receive_buffer = b""
             if client:

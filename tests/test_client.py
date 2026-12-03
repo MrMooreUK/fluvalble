@@ -116,6 +116,26 @@ async def test_reconnect_waits_for_old_disconnect_and_reports_status_in_order():
 
 
 @pytest.mark.asyncio
+async def test_ble_notification_from_retired_session_is_ignored_after_reconnect():
+    client = _make_client()
+    old = SimpleNamespace(is_connected=True, start_notify=AsyncMock(), disconnect=AsyncMock())
+    new = SimpleNamespace(is_connected=True, start_notify=AsyncMock())
+    client.notify_callback = MagicMock()
+    client.notify_uuids = ["state"]
+    client._resolve_characteristics = AsyncMock()
+    with patch.object(client_module, "establish_connection", new=AsyncMock(side_effect=[old, new])):
+        await client._ensure_client()
+        old_notify = old.start_notify.await_args.args[1]
+        await client._safe_disconnect()
+        await client._ensure_client()
+        new_notify = new.start_notify.await_args.args[1]
+    old_notify(None, bytearray(b"stale"))
+    client.notify_callback.assert_not_called()
+    new_notify(None, bytearray(b"fresh"))
+    client.notify_callback.assert_called_once_with(None, bytearray(b"fresh"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("spp", [False, True])
 async def test_verified_ble_write_returns_on_notification_without_fixed_delay(monkeypatch, spp):
     monkeypatch.setattr(client_module, "POST_WRITE_STATE_DELAY", 2)
