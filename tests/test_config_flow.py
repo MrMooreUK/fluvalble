@@ -164,6 +164,28 @@ class TestActiveTimeSchema:
             validate_active_time(value)
 
 
+@pytest.mark.parametrize("mode", ["idle", "after_use", "persistent"])
+def test_connection_mode_only_asks_for_an_idle_timeout_in_idle_mode(mode):
+    flow = OptionsFlowHandler()
+    flow.config_entry.options = {"active_time": 180}
+    flow.async_show_form = MagicMock(return_value={"type": "form"})
+    flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+
+    result = asyncio.run(flow.async_step_init({"connection_mode": mode}))
+
+    if mode == "idle":
+        assert result == {"type": "form"}
+        assert flow.async_show_form.call_args.kwargs["step_id"] == "idle_window"
+        flow.async_create_entry.assert_not_called()
+        asyncio.run(flow.async_step_idle_window({"active_time": 90}))
+    else:
+        assert result == {"type": "create_entry"}
+        flow.async_show_form.assert_not_called()
+    flow.async_create_entry.assert_called_once_with(
+        title="", data={"connection_mode": mode, "active_time": 90 if mode == "idle" else 180}
+    )
+
+
 class TestNormalizeMac:
     def test_already_normalized(self):
         assert normalize_mac("AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"

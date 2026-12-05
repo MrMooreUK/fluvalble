@@ -228,6 +228,7 @@ class Device:
         self._clock_sync_started = False
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
+        self._queued_transactions = 0
         self._command_transaction_owner: asyncio.Task[Any] | None = None
         self._command_transaction_depth = 0
         self._command_generation = 0
@@ -276,7 +277,18 @@ class Device:
                 self._command_transaction_depth -= 1
             return
 
-        await self._command_transaction_lock.acquire()
+        self._queued_transactions += 1
+        try:
+            await self._command_transaction_lock.acquire()
+        except asyncio.CancelledError:
+            if self._queued_transactions == 1 and not self._command_transaction_lock.locked():
+                # Cancellation won the handoff. The previous owner left the
+                # BLE link open for this operation, so it is ours to release.
+                async with self._command_transaction_lock:
+                    await self._disconnect_after_use()
+            raise
+        finally:
+            self._queued_transactions -= 1
         self._command_transaction_owner = task
         self._command_transaction_depth = 1
         if supersede_transition:
@@ -284,9 +296,18 @@ class Device:
         try:
             yield
         finally:
-            self._command_transaction_depth = 0
-            self._command_transaction_owner = None
-            self._command_transaction_lock.release()
+            try:
+                if not self._queued_transactions:
+                    await self._disconnect_after_use()
+            finally:
+                self._command_transaction_depth = 0
+                self._command_transaction_owner = None
+                self._command_transaction_lock.release()
+
+    async def _disconnect_after_use(self) -> None:
+        """Release an on-demand BLE link while holding the transaction lock."""
+        if self._active_time < 0 and isinstance(self.client, Client):
+            await self.client.disconnect()
 
     def touch_seen(self, *, rssi: int | None = None, notify: bool = True) -> None:
         """Record successful advertisement, connection, or command activity."""
@@ -1745,6 +1766,37 @@ class Device:
         return hour * 60 + minute
 
     @serialized_device_command
+    async def async_try_classic_power_on(self) -> bool | None:
+        """Try state-independent power on a known classic fixture."""
+        product = product_from_id(self.product_id)
+        if product is None or not product.manual_preset_count or not isinstance(self.client, Client):
+            return None
+        if not self._classic_power_state_known():
+            return None
+        if not await self._async_prepare_command(classic_power_only=True):
+            return False
+        if self._uses_wifi_protocol() or self._uses_spp_protocol():
+            return None
+        # A notification during connection setup may have changed the bank.
+        if not self._classic_power_state_known():
+            return None
+        self.cancel_channel_mode_restore()
+        return await self._async_set_switch_prepared("led_on_off", True)
+
+    def _classic_power_state_known(self) -> bool:
+        """Only bypass readback when power alone can resume known output."""
+        if not self._control_readback_revision["mode"]:
+            return False
+        mode = self.values.get("mode")
+        if mode in ("automatic", "professional"):
+            return True
+        return (
+            mode == "manual"
+            and all(self._control_readback_revision[channel] for channel in self.numbers())
+            and self.master_brightness() > 0
+        )
+
+    @serialized_device_command
     async def async_set_switch(self, attr: str, value: bool) -> bool:
         """Set switch values and send the updated state to the light."""
         self.cancel_channel_mode_restore()
@@ -1753,6 +1805,9 @@ class Device:
             _LOGGER.warning("Cannot set Fluval switch before BLE device is available")
             return False
 
+        return await self._async_set_switch_prepared(attr, value)
+
+    async def _async_set_switch_prepared(self, attr: str, value: bool) -> bool:
         readback_revision = self._control_readback_revision.get(attr, 0)
         effect_cleared = True
         if (
@@ -2099,14 +2154,18 @@ class Device:
 
         return self.facebd
 
-    async def _async_prepare_command(self, *, refresh_state: bool = False) -> bool:
+    async def _async_prepare_command(self, *, refresh_state: bool = False, classic_power_only: bool = False) -> bool:
         """Resolve the BLE device and connect far enough to know the protocol."""
         if not await self._async_ensure_client() or self.client is None:
             self._set_diagnostic_error("device_not_found", "BLE device is not available")
             return False
         client = self.client
         mode_revision = self._control_readback_revision["mode"]
-        ok = await client.ensure_connected()
+        ok = (
+            await client.ensure_connected(classic_power_only=True)
+            if classic_power_only and self._active_time >= 0 and isinstance(client, Client)
+            else await client.ensure_connected()
+        )
         if not ok:
             self._set_diagnostic_error(
                 "connect_failed",

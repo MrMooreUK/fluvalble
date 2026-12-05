@@ -88,6 +88,78 @@ def _facebd_characteristics():
     ]
 
 
+@pytest.mark.asyncio
+async def test_reconnect_waits_for_old_disconnect_and_reports_status_in_order():
+    client = _make_client()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def disconnect():
+        closing.set()
+        await release.wait()
+
+    client.client = SimpleNamespace(is_connected=True, disconnect=disconnect)
+    client.status_callback = MagicMock()
+    replacement = _FakeGattClient(_facebd_characteristics())
+    with patch.object(client_module, "establish_connection", new=AsyncMock(return_value=replacement)) as connect:
+        old = asyncio.create_task(client._safe_disconnect())
+        await asyncio.wait_for(closing.wait(), 1)
+        new = asyncio.create_task(client._ensure_client())
+        try:
+            await asyncio.sleep(0)
+            connect.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(old, new)
+    assert new.result() is replacement
+    assert [call.args[0] for call in client.status_callback.call_args_list] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_ble_notification_from_retired_session_is_ignored_after_reconnect():
+    client = _make_client()
+    old = SimpleNamespace(is_connected=True, start_notify=AsyncMock(), disconnect=AsyncMock())
+    new = SimpleNamespace(is_connected=True, start_notify=AsyncMock())
+    client.notify_callback = MagicMock()
+    client.notify_uuids = ["state"]
+    client._resolve_characteristics = AsyncMock()
+    with patch.object(client_module, "establish_connection", new=AsyncMock(side_effect=[old, new])):
+        await client._ensure_client()
+        old_notify = old.start_notify.await_args.args[1]
+        await client._safe_disconnect()
+        await client._ensure_client()
+        new_notify = new.start_notify.await_args.args[1]
+    old_notify(None, bytearray(b"stale"))
+    client.notify_callback.assert_not_called()
+    new_notify(None, bytearray(b"fresh"))
+    client.notify_callback.assert_called_once_with(None, bytearray(b"fresh"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spp", [False, True])
+async def test_verified_ble_write_returns_on_notification_without_fixed_delay(monkeypatch, spp):
+    monkeypatch.setattr(client_module, "POST_WRITE_STATE_DELAY", 2)
+    client = _make_client()
+    client.raw_facebd = True
+    client.spp_transport = spp
+    client.command_write_uuid = "write"
+    client.client = SimpleNamespace(is_connected=True)
+    client.ping = MagicMock()
+    client.update_callback = MagicMock(return_value=True)
+    client.request_state = AsyncMock(return_value=False)
+    state = {protocol.SPP_SWITCH_KEY if spp else protocol.WIFI_SWITCH_KEY: True}
+    frame = (b"\xd2" if spp else b"") + protocol.cbor_map(state)
+
+    async def write(*_):
+        # Deliver confirmation after the caller starts waiting.
+        asyncio.get_running_loop().call_soon(client._dispatch_update, frame)
+
+    client._write_packet = AsyncMock(side_effect=write)
+    assert await asyncio.wait_for(client.send_now(protocol.cbor_map(state), expected_state=state), 0.5)
+    assert client.last_write_verified
+    client.request_state.assert_not_awaited()
+
+
 def _plant_pro_characteristics():
     return [
         _FakeCharacteristic(
@@ -768,16 +840,17 @@ def test_finite_disconnect_does_not_reconnect_until_demand():
     create_task.assert_not_called()
 
 
-def test_finite_heartbeat_reconnects_once_after_command_releases():
-    asyncio.run(_async_test_finite_heartbeat_reconnects_once_after_command_releases())
+@pytest.mark.parametrize("active_time", [120, 0])
+def test_heartbeat_reconnects_once_after_command_releases(active_time):
+    asyncio.run(_async_test_heartbeat_reconnects_once_after_command_releases(active_time))
 
 
-async def _async_test_finite_heartbeat_reconnects_once_after_command_releases():
-    client = _make_client(active_time=120, ping_interval=60)
+async def _async_test_heartbeat_reconnects_once_after_command_releases(active_time):
+    client = _make_client(active_time=active_time, ping_interval=60)
     client.request_state = AsyncMock(return_value=True)
     client.connect_task = None
     client.wake_read_uuid = "wake"
-    client.ping_time = time.time() + 120
+    client._extend_idle_window()
     old = SimpleNamespace(
         is_connected=True,
         read_gatt_char=AsyncMock(return_value=b""),
@@ -833,8 +906,9 @@ def test_stale_disconnect_callback_cannot_clear_new_connection():
     assert client.client is current
 
 
-def test_final_stop_prevents_disconnect_callback_from_reconnecting():
-    client = _make_client(active_time=120)
+@pytest.mark.parametrize("active_time", [120, 0])
+def test_final_stop_prevents_disconnect_callback_from_reconnecting(active_time):
+    client = _make_client(active_time=active_time)
     client.connect_task = None
     connected = MagicMock()
     client.client = connected
@@ -847,15 +921,21 @@ def test_final_stop_prevents_disconnect_callback_from_reconnecting():
     create_task.assert_not_called()
 
 
-def test_connection_uses_finite_idle_deadline():
-    client = _make_client(active_time=120)
+@pytest.mark.parametrize("active_time", [120, 0, -1])
+def test_connection_policy_controls_heartbeat_and_idle_deadline(active_time):
+    client = _make_client(active_time=active_time)
     with patch(
         "custom_components.fluvalble.core.client.asyncio.create_task",
         side_effect=lambda coro: _FakeTask(coro),
     ):
         client.ping()
 
-    assert time.time() < client.ping_time <= time.time() + 120
+    if active_time == 0:
+        assert client.ping_time == float("inf")
+    elif active_time < 0:
+        assert client.ping_task is None
+    else:
+        assert time.time() < client.ping_time <= time.time() + 120
 
 
 def test_disconnect_is_reusable_but_stop_is_final():

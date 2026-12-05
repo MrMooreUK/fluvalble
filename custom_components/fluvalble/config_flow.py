@@ -32,6 +32,10 @@ from homeassistant.helpers.device_registry import format_mac
 from .core import (
     CONFIG_ENTRY_VERSION,
     CONF_ACTIVE_TIME,
+    CONF_CONNECTION_MODE,
+    CONNECTION_AFTER_USE,
+    CONNECTION_IDLE,
+    CONNECTION_PERSISTENT,
     CONF_LAMP_PROFILE,
     CONF_PING_INTERVAL,
     CONF_RESTORE_PREVIOUS_MODE,
@@ -97,10 +101,12 @@ OPTIONS_SCHEMA = vol.Schema(
             int,
             vol.Range(min=5, max=60),
         ),
-        # Keep the form schema serializable by Home Assistant.
-        vol.Optional(CONF_ACTIVE_TIME, default=DEFAULT_ACTIVE_TIME): vol.All(
-            int,
-            vol.Range(min=30, max=600),
+        vol.Optional(CONF_CONNECTION_MODE, default=CONNECTION_IDLE): vol.In(
+            {
+                CONNECTION_IDLE: "Disconnect when idle",
+                CONNECTION_AFTER_USE: "Disconnect after use",
+                CONNECTION_PERSISTENT: "Keep connected",
+            }
         ),
         vol.Optional(
             CONF_RESTORE_PREVIOUS_MODE,
@@ -432,12 +438,50 @@ class OptionsFlowHandler(OptionsFlowBase):
             return self._legacy_config_entry
         return self.config_entry
 
+    async def _async_save_connection_mode(
+        self, user_input: dict[str, Any], *, explicit_ble: bool = False
+    ) -> ConfigFlowResult:
+        """Save the selected policy; only idle mode needs a duration form."""
+        options = {**self._config_entry().options, **user_input}
+        if explicit_ble:
+            options["transport"] = "bluetooth"
+        elif "transport" not in self._config_entry().options:
+            options.pop("transport", None)
+        else:
+            options["transport"] = self._config_entry().options["transport"]
+        if options[CONF_CONNECTION_MODE] != CONNECTION_IDLE:
+            return self.async_create_entry(title="", data=options)
+        self._idle_options = options
+        return await self.async_step_idle_window()
+
+    async def async_step_idle_window(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Set the timeout for the idle policy."""
+        errors = {}
+        if user_input is not None:
+            try:
+                duration = validate_active_time(user_input[CONF_ACTIVE_TIME])
+            except vol.Invalid:
+                errors[CONF_ACTIVE_TIME] = "invalid_active_time"
+            else:
+                return self.async_create_entry(title="", data={**self._idle_options, CONF_ACTIVE_TIME: duration})
+        duration = self._idle_options.get(CONF_ACTIVE_TIME, DEFAULT_ACTIVE_TIME)
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_ACTIVE_TIME, default=duration or DEFAULT_ACTIVE_TIME): vol.All(
+                    int, vol.Range(min=30, max=600)
+                )
+            }
+        )
+        return self.async_show_form(step_id="idle_window", data_schema=schema, errors=errors)
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Show and handle the options form."""
         entry = self._config_entry()
         if entry.data.get("product_id") == 532 and _mqtt_configured(self.hass):
             return await self.async_step_connection(user_input)
         if user_input is not None:
+            if CONF_CONNECTION_MODE in user_input:
+                return await self._async_save_connection_mode(user_input)
             try:
                 validate_active_time(user_input[CONF_ACTIVE_TIME])
             except vol.Invalid:
@@ -604,6 +648,8 @@ class OptionsFlowHandler(OptionsFlowBase):
     async def async_step_bluetooth_options(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors = {}
         if user_input is not None:
+            if CONF_CONNECTION_MODE in user_input:
+                return await self._async_save_connection_mode(user_input, explicit_ble=True)
             try:
                 validate_active_time(user_input[CONF_ACTIVE_TIME])
             except vol.Invalid:

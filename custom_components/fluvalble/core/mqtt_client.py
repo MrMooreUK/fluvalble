@@ -122,6 +122,7 @@ class MqttClient:
         self._connect_lock = asyncio.Lock()
         self._unsubscribers: list[Callable] = []
         self._monitor: asyncio.Task | None = None
+        self._poll_read: asyncio.Task[bool] | None = None
         self._refresh_requested = asyncio.Event()
         self._stopping = False
         self._online = False
@@ -227,6 +228,7 @@ class MqttClient:
 
     async def request_state(self, expected_state=None, *, state_validator=None, timeout=None) -> bool:
         """Require fresh state, accumulating split maps within this read only."""
+        await self._preempt_poll()
         async with self._read_lock:
             self._observed_state = {}
             self._state_update_event.clear()
@@ -260,6 +262,7 @@ class MqttClient:
 
     async def send_now(self, data, *, expected_state=None, verify=True) -> bool:
         async with self._command_lock:
+            await self._preempt_poll()
             self.last_write_verified = False
             self.last_write_targets = []
             self.last_expected_state = dict(expected_state or {})
@@ -280,6 +283,13 @@ class MqttClient:
                 self._broker_status(False)
                 return False
 
+    async def _preempt_poll(self) -> None:
+        """Give explicit reads and writes priority over periodic readback."""
+        read = self._poll_read
+        if read is not None and read is not asyncio.current_task() and not read.done():
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+
     async def _poll(self) -> None:
         while not self._stopping:
             with contextlib.suppress(TimeoutError):
@@ -288,8 +298,17 @@ class MqttClient:
             self._refresh_requested.clear()
             try:
                 async with self._command_lock:
-                    if not self._stopping:
-                        await self.request_state(state_validator=self.state_validator)
+                    if self._stopping:
+                        return
+                    self._poll_read = asyncio.create_task(self.request_state(state_validator=self.state_validator))
+                try:
+                    await self._poll_read
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        raise
+                finally:
+                    self._poll_read = None
             except Exception:
                 _LOGGER.exception("Unexpected failure polling Fluval over local MQTT")
                 self._broker_status(False)

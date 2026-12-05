@@ -74,20 +74,26 @@
       },
       "bluetooth_options": {
         "title": "Bluetooth options",
-        "data": {"lamp_profile": "Lamp type", "ping_interval": "Keep-alive interval (seconds)", "active_time": "Active connection window (seconds)", "restore_previous_mode": "Restore previous mode after channels reach zero"}
+        "data": {"lamp_profile": "Lamp type", "ping_interval": "Keep-alive interval (seconds)", "connection_mode": "Bluetooth connection mode", "restore_previous_mode": "Restore previous mode after channels reach zero"},
+        "data_description": {"connection_mode": "Keep connected gives the fastest response but may prevent Fluval Connect from connecting."}
+      },
+      "idle_window": {
+        "title": "Bluetooth idle timeout",
+        "data": {"active_time": "Active connection window (seconds)"},
+        "data_description": {"active_time": "Disconnect after 30–600 seconds of inactivity. Default: 120 seconds."}
       },
       "init": {
         "title": "Fluval BLE options",
         "data": {
           "lamp_profile": "Lamp type",
           "ping_interval": "Keep-alive interval (seconds)",
-          "active_time": "Active connection window (seconds)",
+          "connection_mode": "Bluetooth connection mode",
           "restore_previous_mode": "Restore previous mode after channels reach zero"
         },
         "data_description": {
           "lamp_profile": "Override auto-detection when the wrong model or channel count is shown. Plant and Marine/Reef use their distinct five-channel spectral layouts.",
           "ping_interval": "How often Home Assistant reads from the light to keep the BLE connection alive. Lower values improve reliability at the cost of slightly more radio traffic. Default: 10 s.",
-          "active_time": "How long to maintain the BLE connection after the last command. Use 30–600 seconds to disconnect when idle and release the Bluetooth connection for the Fluval app or gateway. Default: 120 s.",
+          "connection_mode": "Keep connected gives the fastest response but may prevent Fluval Connect from connecting.",
           "restore_previous_mode": "After all exact channel sliders reach zero, wait three seconds and restore the mode used before channel adjustment. Any new channel, power, or mode control cancels the restoration. This may allow the fixture's Auto or Professional schedule to turn the light back on. Default: off."
         }
       }

@@ -15,6 +15,7 @@ from custom_components.fluvalble.core import (
     LAMP_PROFILE_PLANT_PRO,
 )
 from custom_components.fluvalble.core import protocol
+from custom_components.fluvalble.core.client import Client
 from custom_components.fluvalble.core.device import (
     AQUASKY_NUMBERS,
     CHANNEL_NAMES_AQUASKY,
@@ -31,6 +32,49 @@ from custom_components.fluvalble.core.products import PRODUCTS
 
 SPP_PRODUCT_IDS = {385, 386, 545, 546, 547, 548, 563, 564}
 FACEBD_PRODUCT_IDS = {532}
+
+
+@pytest.mark.asyncio
+async def test_after_use_disconnects_once_after_nested_and_queued_operations():
+    device = Device("Fluval", active_time=-1)
+    device.client = MagicMock(spec=Client)
+    device.client.disconnect = AsyncMock()
+    completed = []
+
+    async def later():
+        async with device.command_transaction():
+            device.client.disconnect.assert_not_awaited()
+            completed.append("readback")
+
+    async with device.command_transaction():
+        async with device.command_transaction():
+            completed.append("write")
+        task = asyncio.create_task(later())
+        await asyncio.sleep(0)
+        device.client.disconnect.assert_not_awaited()
+    await task
+
+    assert completed == ["write", "readback"]
+    device.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_after_use_releases_link_if_queued_operation_is_cancelled_at_handoff():
+    device = Device("Fluval", active_time=-1)
+    device.client = MagicMock(spec=Client)
+    device.client.disconnect = AsyncMock()
+
+    async def queued():
+        async with device.command_transaction():
+            pytest.fail("Cancelled operation must not run")
+
+    async with device.command_transaction():
+        task = asyncio.create_task(queued())
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    device.client.disconnect.assert_awaited_once()
 
 
 def _make_device(name="AquaSky3.0_Test", model="AquaSky Bluetooth LED", manual_readback=False, **config):

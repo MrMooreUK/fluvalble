@@ -7,6 +7,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Per-fixture BLE connection modes: disconnect when idle (unchanged default),
+  disconnect after use, or keep connected.
+
+### Fixed
+
+- Serialize BLE disconnect and reconnect. On classic fixtures, skip the
+  initial readback for plain power-on only when a nonzero Manual bank or
+  scheduled mode is already confirmed.
+- Discard an outstanding classic background snapshot if Power On superseded
+  it, without blocking subsequent fixture state updates.
+- Accept matching FACEBD/SPP readback without a fixed delay, and give
+  user commands priority over periodic MQTT reads.
+
 ## [0.0.18] — 2026-11-24
 
 ### Added
