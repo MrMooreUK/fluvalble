@@ -52,6 +52,7 @@ from .core import (
     LAMP_PROFILE_PLANT_PRO,
 )
 from .core.discovery import discovery_metadata, is_likely_fluval
+from .core.products import product_from_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -454,6 +455,24 @@ class OptionsFlowHandler(OptionsFlowBase):
         self._idle_options = options
         return await self.async_step_idle_window()
 
+    def _show_ble_options(
+        self, step_id: str, suggestions: dict[str, Any], errors: dict[str, str] | None = None
+    ) -> ConfigFlowResult:
+        """Display the detected model; allow a profile override only as a fallback."""
+        product_id = self._config_entry().data.get("product_id")
+        product = product_from_id(product_id)
+        schema = OPTIONS_SCHEMA
+        model = "Not identified"
+        if product is not None:
+            model = product.model or f"Fluval (product ID {product_id})"
+            schema = vol.Schema({key: val for key, val in schema.schema.items() if key != CONF_LAMP_PROFILE})
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=self.add_suggested_values_to_schema(schema, suggestions),
+            description_placeholders={"detected_model": model},
+            errors=errors or {},
+        )
+
     async def async_step_idle_window(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Set the timeout for the idle policy."""
         errors = {}
@@ -485,24 +504,11 @@ class OptionsFlowHandler(OptionsFlowBase):
             try:
                 validate_active_time(user_input[CONF_ACTIVE_TIME])
             except vol.Invalid:
-                return self.async_show_form(
-                    step_id="init",
-                    data_schema=self.add_suggested_values_to_schema(
-                        OPTIONS_SCHEMA,
-                        user_input,
-                    ),
-                    errors={CONF_ACTIVE_TIME: "invalid_active_time"},
-                )
+                return self._show_ble_options("init", user_input, {CONF_ACTIVE_TIME: "invalid_active_time"})
             options = {**entry.options, **{key: value for key, value in user_input.items() if key != "transport"}}
             return self.async_create_entry(title="", data=options)
 
-        return self.async_show_form(
-            step_id="init",
-            data_schema=self.add_suggested_values_to_schema(
-                OPTIONS_SCHEMA,
-                self._config_entry().options,
-            ),
-        )
+        return self._show_ble_options("init", entry.options)
 
     async def async_step_connection(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Select transport without replacing the config entry or entity IDs."""
@@ -658,11 +664,7 @@ class OptionsFlowHandler(OptionsFlowBase):
                 return self.async_create_entry(
                     title="", data={**self._config_entry().options, **user_input, "transport": "bluetooth"}
                 )
-        return self.async_show_form(
-            step_id="bluetooth_options",
-            data_schema=self.add_suggested_values_to_schema(OPTIONS_SCHEMA, user_input or self._config_entry().options),
-            errors=errors,
-        )
+        return self._show_ble_options("bluetooth_options", user_input or self._config_entry().options, errors)
 
 
 class InvalidFormat(HomeAssistantError):

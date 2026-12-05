@@ -211,9 +211,10 @@ how often Home Assistant reads from a fixture while the active connection window
 is open. Lower values can improve link responsiveness at the cost of more BLE
 traffic; it does not extend the active connection window.
 
-**Lamp profile** normally remains **Auto-detect (APK product ID first)**. It is
-an advanced fallback for an unidentified fixture when its confirmed family is
-known; it should not be used to override an identified product.
+Recognized fixtures show their detected model or product ID. **Lamp profile
+override** is available only when no product ID matches the catalogue. Leave
+it on **Auto-detect** unless you know the fixture's channel layout and need to
+correct it.
 
 The optional **Restore previous mode after channels reach zero** setting keeps
 exact channel-slider adjustments in Manual mode while any channel remains above
