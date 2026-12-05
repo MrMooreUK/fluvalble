@@ -8,6 +8,7 @@
       "mqtt_required": "Configure the MQTT integration with your local broker first.",
       "cannot_connect": "Failed to connect",
       "invalid_format": "Invalid MAC address format. Use AA:BB:CC:DD:EE:FF.",
+      "unverified_fixture": "Home Assistant has not identified a supported Fluval light at this address. Check the address, keep the fixture powered and in Bluetooth range, then try again.",
       "unknown": "Unexpected error"
     },
     "step": {
@@ -21,7 +22,7 @@
         "data": {
           "mac": "MAC address"
         },
-        "description": "Enter the Bluetooth MAC address of your Fluval light (e.g. {mac_example}). You can find it in your phone's Bluetooth settings or the Fluval app."
+        "description": "Enter your Fluval light’s Bluetooth address (e.g. {mac_example}). Keep the light powered and in Bluetooth range so Home Assistant can verify its model."
       },
       "local_mqtt": {
         "title": "Native local Wi-Fi (experimental)",
@@ -75,9 +76,8 @@
       "bluetooth_options": {
         "title": "Bluetooth options",
         "description": "Detected model: {detected_model}",
-        "data": {"lamp_profile": "Lamp profile override", "ping_interval": "Keep-alive interval (seconds)", "connection_mode": "Bluetooth connection mode", "restore_previous_mode": "Restore previous mode after channels reach zero"},
+        "data": {"ping_interval": "Keep-alive interval (seconds)", "connection_mode": "Bluetooth connection mode", "restore_previous_mode": "Restore previous mode after channels reach zero"},
         "data_description": {
-          "lamp_profile": "Leave on Auto-detect unless you know the fixture's channel layout and need to correct it.",
           "connection_mode": "Keep connected gives the fastest response but may prevent Fluval Connect from connecting."
         }
       },
@@ -90,13 +90,11 @@
         "title": "Fluval BLE options",
         "description": "Detected model: {detected_model}",
         "data": {
-          "lamp_profile": "Lamp profile override",
           "ping_interval": "Keep-alive interval (seconds)",
           "connection_mode": "Bluetooth connection mode",
           "restore_previous_mode": "Restore previous mode after channels reach zero"
         },
         "data_description": {
-          "lamp_profile": "Leave on Auto-detect unless you know the fixture's channel layout and need to correct it.",
           "ping_interval": "How often Home Assistant reads from the light to keep the BLE connection alive. Lower values improve reliability at the cost of slightly more radio traffic. Default: 10 s.",
           "connection_mode": "Keep connected gives the fastest response but may prevent Fluval Connect from connecting.",
           "restore_previous_mode": "After all exact channel sliders reach zero, wait three seconds and restore the mode used before channel adjustment. Any new channel, power, or mode control cancels the restoration. This may allow the fixture's Auto or Professional schedule to turn the light back on. Default: off."

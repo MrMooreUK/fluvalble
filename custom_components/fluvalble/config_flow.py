@@ -36,20 +36,12 @@ from .core import (
     CONNECTION_AFTER_USE,
     CONNECTION_IDLE,
     CONNECTION_PERSISTENT,
-    CONF_LAMP_PROFILE,
     CONF_PING_INTERVAL,
     CONF_RESTORE_PREVIOUS_MODE,
     DEFAULT_ACTIVE_TIME,
-    DEFAULT_LAMP_PROFILE,
     DEFAULT_PING_INTERVAL,
     DEFAULT_RESTORE_PREVIOUS_MODE,
     DOMAIN,
-    LAMP_PROFILE_AQUASKY,
-    LAMP_PROFILE_AQUASKY3,
-    LAMP_PROFILE_AUTO,
-    LAMP_PROFILE_MARINE,
-    LAMP_PROFILE_PLANT,
-    LAMP_PROFILE_PLANT_PRO,
 )
 from .core.discovery import discovery_metadata, is_likely_fluval
 from .core.products import product_from_id
@@ -88,16 +80,6 @@ def validate_active_time(value: Any) -> int:
 
 OPTIONS_SCHEMA = vol.Schema(
     {
-        vol.Optional(CONF_LAMP_PROFILE, default=DEFAULT_LAMP_PROFILE): vol.In(
-            {
-                LAMP_PROFILE_AUTO: "Auto-detect (APK product ID first)",
-                LAMP_PROFILE_PLANT: "Plant 5-channel (Pink–Warm White)",
-                LAMP_PROFILE_PLANT_PRO: "Current Plant 5-channel (Pink–Warm White)",
-                LAMP_PROFILE_MARINE: "Marine/Reef 5-channel spectrum",
-                LAMP_PROFILE_AQUASKY: "AquaSky 2.0 (4-channel RGBW)",
-                LAMP_PROFILE_AQUASKY3: "AquaSky 3.0 / FACEBD (4-channel RGBW)",
-            }
-        ),
         vol.Optional(CONF_PING_INTERVAL, default=DEFAULT_PING_INTERVAL): vol.All(
             int,
             vol.Range(min=5, max=60),
@@ -407,11 +389,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
                     _LOGGER.exception("Unexpected exception")
                     errors["base"] = "unknown"
                 else:
-                    return self.async_create_entry(title=info["title"], data=info["data"])
+                    if product_from_id(info["data"].get("product_id")) is not None:
+                        return self.async_create_entry(title=info["title"], data=info["data"])
+                    errors["base"] = "unverified_fixture"
 
         return self.async_show_form(
             step_id="manual",
-            data_schema=vol.Schema({vol.Required(CONF_MAC): str}),
+            data_schema=vol.Schema({vol.Required(CONF_MAC, default=(user_input or {}).get(CONF_MAC, "")): str}),
             errors=errors,
             description_placeholders={"mac_example": "AA:BB:CC:DD:EE:FF"},
         )
@@ -458,17 +442,15 @@ class OptionsFlowHandler(OptionsFlowBase):
     def _show_ble_options(
         self, step_id: str, suggestions: dict[str, Any], errors: dict[str, str] | None = None
     ) -> ConfigFlowResult:
-        """Display the detected model; allow a profile override only as a fallback."""
+        """Display the detected model without allowing a profile override."""
         product_id = self._config_entry().data.get("product_id")
         product = product_from_id(product_id)
-        schema = OPTIONS_SCHEMA
         model = "Not identified"
         if product is not None:
             model = product.model or f"Fluval (product ID {product_id})"
-            schema = vol.Schema({key: val for key, val in schema.schema.items() if key != CONF_LAMP_PROFILE})
         return self.async_show_form(
             step_id=step_id,
-            data_schema=self.add_suggested_values_to_schema(schema, suggestions),
+            data_schema=self.add_suggested_values_to_schema(OPTIONS_SCHEMA, suggestions),
             description_placeholders={"detected_model": model},
             errors=errors or {},
         )

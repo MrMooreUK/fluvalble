@@ -211,10 +211,9 @@ how often Home Assistant reads from a fixture while the active connection window
 is open. Lower values can improve link responsiveness at the cost of more BLE
 traffic; it does not extend the active connection window.
 
-Recognized fixtures show their detected model or product ID. **Lamp profile
-override** is available only when no product ID matches the catalogue. Leave
-it on **Auto-detect** unless you know the fixture's channel layout and need to
-correct it.
+Configure shows the detected model or product ID. The channel layout is selected
+automatically. For manual Bluetooth setup, Home Assistant must first hear a
+recognized Fluval advertisement from the address you enter.
 
 The optional **Restore previous mode after channels reach zero** setting keeps
 exact channel-slider adjustments in Manual mode while any channel remains above
