@@ -5,9 +5,12 @@ All HA stubs are registered by conftest.py before this module loads.
 """
 
 import asyncio
+import json
 import os
+from pathlib import Path
 import sys
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import voluptuous as vol
@@ -30,6 +33,7 @@ from custom_components.fluvalble.core import (
     CONF_RESTORE_PREVIOUS_MODE,
     DEFAULT_RESTORE_PREVIOUS_MODE,
 )
+from custom_components.fluvalble.core.products import PRODUCTS
 
 
 def test_restore_previous_mode_option_defaults_off():
@@ -110,7 +114,12 @@ def test_options_flow_uses_saved_values_as_suggestions():
     assert result == {"type": "form"}
     flow.add_suggested_values_to_schema.assert_called_once()
     assert flow.add_suggested_values_to_schema.call_args.args[1] is options
-    flow.async_show_form.assert_called_once_with(step_id="init", data_schema=suggested_schema)
+    flow.async_show_form.assert_called_once_with(
+        step_id="init",
+        data_schema=suggested_schema,
+        description_placeholders={"detected_model": "Not identified"},
+        errors={},
+    )
 
 
 def test_options_flow_submission_is_owned_by_reload_helper():
@@ -149,8 +158,63 @@ def test_options_flow_rejects_connection_windows_between_one_and_twenty_nine():
     flow.async_show_form.assert_called_once_with(
         step_id="init",
         data_schema=suggested_schema,
+        description_placeholders={"detected_model": "Not identified"},
         errors={"active_time": "invalid_active_time"},
     )
+
+
+@pytest.mark.parametrize("step", ["init", "bluetooth_options"])
+@pytest.mark.parametrize("product_id", [*PRODUCTS, None, 999999])
+def test_ble_options_show_identity_without_a_profile_override(step, product_id):
+    flow = OptionsFlowHandler(config_entries.ConfigEntry(data={"product_id": product_id}))
+    flow.hass = MagicMock()
+    flow.async_show_form = MagicMock()
+    flow.add_suggested_values_to_schema = MagicMock(side_effect=lambda schema, _: schema)
+    with patch("custom_components.fluvalble.config_flow._mqtt_configured", return_value=False):
+        asyncio.run(getattr(flow, f"async_step_{step}")())
+
+    form = flow.async_show_form.call_args.kwargs
+    assert "connection_mode" in form["data_schema"].schema
+    product = PRODUCTS.get(product_id)
+    assert "lamp_profile" not in form["data_schema"].schema
+    assert form["description_placeholders"] == {
+        "detected_model": (product.model or f"Fluval (product ID {product_id})") if product else "Not identified"
+    }
+
+
+@pytest.mark.parametrize("filename", ["strings.json", "translations/en.json"])
+def test_ble_options_have_human_readable_labels(filename):
+    path = Path(__file__).resolve().parents[1] / "custom_components" / "fluvalble" / filename
+    steps = json.loads(path.read_text(encoding="utf-8"))["options"]["step"]
+    for step in ("init", "bluetooth_options"):
+        assert steps[step]["data"]["connection_mode"] == "Bluetooth connection mode"
+        assert "lamp_profile" not in steps[step]["data"]
+        assert "{detected_model}" in steps[step]["description"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [None, {}, {12592: b"ff"}, {12592: b"48"}])
+async def test_manual_ble_setup_requires_catalogued_advertisement(payload):
+    flow = ConfigFlow()
+    flow.hass = MagicMock()
+    flow.async_set_unique_id = AsyncMock()
+    flow._abort_if_unique_id_configured = MagicMock()
+    flow._mac_already_configured = MagicMock(return_value=False)
+    flow.async_create_entry = MagicMock()
+    flow.async_show_form = MagicMock()
+    info = None
+    if payload is not None:
+        info = SimpleNamespace(
+            name="Fluval",
+            advertisement=SimpleNamespace(service_uuids=[], service_data={}, manufacturer_data=payload),
+        )
+    with patch("custom_components.fluvalble.config_flow.bluetooth.async_last_service_info", return_value=info):
+        await flow.async_step_manual({"mac": "AA:BB:CC:DD:EE:FF"})
+    if payload == {12592: b"48"}:
+        assert flow.async_create_entry.call_args.kwargs["data"]["product_id"] == 328
+    else:
+        flow.async_create_entry.assert_not_called()
+        assert flow.async_show_form.call_args.kwargs["errors"] == {"base": "unverified_fixture"}
 
 
 class TestActiveTimeSchema:
