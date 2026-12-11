@@ -80,6 +80,8 @@ local adapter and ESPHome Bluetooth proxies as signal and availability change.
 
 ### Option A: Home Assistant Marketplace (recommended)
 
+[![Open Fluval Aquarium LED in your Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=MrMooreUK&repository=fluvalble&category=integration)
+
 On Home Assistant 2026.11 or newer, open **Settings → Marketplace**.
 
 1. Search for **Fluval Aquarium LED** and select the listing from **MrMooreUK/fluvalble**.
