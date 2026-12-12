@@ -78,16 +78,17 @@ local adapter and ESPHome Bluetooth proxies as signal and availability change.
 
 ## Installation
 
-### Option A: HACS (recommended)
+### Option A: Home Assistant Marketplace (recommended)
 
-[![Open your Home Assistant instance and open this repository inside HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=MrMooreUK&repository=fluvalble&category=integration)
+[![Open Fluval Aquarium LED in your Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=MrMooreUK&repository=fluvalble&category=integration)
 
-1. Ensure [HACS](https://hacs.xyz/) is installed.
-2. In HACS: **Integrations** → **⋮** → **Custom repositories**.
-3. Add: `https://github.com/MrMooreUK/fluvalble`
-   Type: **Integration**.
-4. Search for **Fluval Aquarium LED** or **Fluval BLE**, then install.
-5. Restart Home Assistant.
+On Home Assistant 2026.11 or newer, open **Settings → Marketplace**.
+
+1. Search for **Fluval Aquarium LED** and select the listing from **MrMooreUK/fluvalble**.
+2. Install it, then restart Home Assistant if prompted.
+
+The integration is in the default catalog, so there is no custom repository to add.
+On older Home Assistant versions, find the same listing in [HACS](https://hacs.xyz/) instead.
 
 ### Option B: Manual
 
