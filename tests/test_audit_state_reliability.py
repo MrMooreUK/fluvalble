@@ -73,7 +73,7 @@ def test_effect_failure_keeps_confirmed_partial_operations(transport, product):
 
         async def send(packet):
             if packet == mode(0):
-                report(d, transport, [10] + [0] * (len(d.numbers()) - 1))
+                report(d, transport, [10] + [0] * (len(d.numbers()) - 1), power=False)
                 return True
             if packet == power(True):
                 report(d, transport, [77] + [0] * (len(d.numbers()) - 1))

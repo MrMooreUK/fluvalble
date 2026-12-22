@@ -737,7 +737,7 @@ async def _async_test_native_weather_effect_uses_apk_packet():
     )
     device._async_prepare_command = AsyncMock(return_value=True)
     device._async_send_packet = AsyncMock(return_value=True)
-    device.async_refresh_state = AsyncMock(return_value=False)
+    device.async_refresh_state = AsyncMock(return_value=True)
 
     assert await device.async_set_effect("Lightning")
 
@@ -770,7 +770,7 @@ async def _async_test_complete_device_commands_cannot_interleave_packets():
     device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb")
     device.values.update({"mode": "automatic", "led_on_off": False})
     device._async_prepare_command = AsyncMock(return_value=True)
-    device.async_refresh_state = AsyncMock(return_value=False)
+    device.async_refresh_state = AsyncMock(return_value=True)
     first_packet_started = asyncio.Event()
     release_first_packet = asyncio.Event()
     packets = []

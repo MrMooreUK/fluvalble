@@ -31,10 +31,10 @@ def saved(device, levels):
     }
 
 
-def report(device, transport, levels, mode=0, effect=0):
+def report(device, transport, levels, mode=0, effect=0, power=True):
     if transport == "classic":
         body = (
-            bytes([mode, 1, effect])
+            bytes([mode, power, effect])
             + b"".join((value * 10).to_bytes(2, "little") for value in levels)
             + bytes(len(levels) * 4)
         )
@@ -43,7 +43,7 @@ def report(device, transport, levels, mode=0, effect=0):
         keys = protocol.SPP_CHANNEL_KEYS if transport == "spp" else protocol.WIFI_CHANNEL_KEYS
         fields = {
             1 if transport == "spp" else 103: mode,
-            2 if transport == "spp" else 104: True,
+            2 if transport == "spp" else 104: power,
             14 if transport == "spp" else 109: effect,
             **dict(zip(keys, levels)),
         }
@@ -840,5 +840,58 @@ def test_leaving_an_effect_after_a_restart_returns_to_the_saved_mix():
         assert await device.async_stop_effect()
         assert device._async_send_packet.await_args.args[0] == protocol.old_all_zone_packet([20, 40, 60, 80])
         assert device.effect_off_mix is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["automatic", "manual"])
+def test_a_classic_effect_waits_for_the_mix_it_would_replace(mode):
+    """The light reports its mix in Manual mode only, and an effect clears it there."""
+
+    async def run():
+        device = make_device(328, "classic")
+        device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb", last_error=None)
+        # Manual can have been selected without an answer from the light.
+        device.values["mode"] = mode
+        device._control_readback_revision["mode"] = 1
+        device._async_send_packet = AsyncMock(return_value=True)
+        for _ in range(2):
+            assert not await device.async_set_effect("Full moon")
+            assert device.diagnostics["status"] == "manual_channels_unavailable"
+            assert device._async_send_packet.await_args.args[0] == protocol.old_mode_packet(0)
+
+        async def refresh(**_):
+            report(device, "classic", [20, 40, 60, 80], power=False)
+            return True
+
+        device.async_refresh_state = AsyncMock(side_effect=refresh)
+        device._async_send_packet.reset_mock()
+        assert await device.async_set_effect("Full moon")
+        # Power follows what the light reported in Manual, not the cached Automatic state.
+        assert [call.args[0] for call in device._async_send_packet.await_args_list] == [
+            protocol.old_mode_packet(0),
+            protocol.old_switch_packet(True),
+            protocol.old_weather_effect_packet(device._native_effect_id("Full moon")),
+        ]
+        assert device.values["led_on_off"] is True
+        assert list(device.effect_off_mix.values()) == [20, 40, 60, 80]
+
+    asyncio.run(run())
+
+
+def test_an_explicit_all_zero_request_also_forgets_the_stored_mix():
+    async def run():
+        disk = {}
+        with patch("custom_components.fluvalble.manual_settings.Store", fake_store(disk)):
+            device = make_device(328, "classic")
+            entry = SimpleNamespace(entry_id="one")
+            (await manual_settings.async_manual_settings_storage(None, entry))(device)
+            device.effect_off_mix = dict(zip(device.numbers(), [20, 40, 60, 80]))
+            report(device, "classic", [0] * 4, power=False)
+            assert disk["fluvalble.one.manual_settings"]["effect_mix"]["levels"] == [20, 40, 60, 80]
+            device._async_send_packet = AsyncMock()
+            assert await device.async_set_channels(dict.fromkeys(device.numbers(), 0))
+            device._async_send_packet.assert_not_awaited()
+            assert disk["fluvalble.one.manual_settings"]["effect_mix"] is None
 
     asyncio.run(run())

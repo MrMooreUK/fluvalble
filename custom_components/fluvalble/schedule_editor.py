@@ -102,15 +102,22 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
         check()
         if not await device.async_refresh_state(schedule=key, modes=modes):
             raise ValueError("Unable to read the fixture before saving")
-        if device.values.get("mode") not in modes:
-            raise ValueError(f"Select {mode_name} mode on the light first")
-        if baseline is not _ANY_BASELINE and normalize(device.values.get(key)) != baseline:
-            raise ValueError("Schedule changed. Reload it before saving")
         transport = _transport(device)
-        expected, packet = build(device.values.get(key), transport, len(device.numbers()))
-        check()
-        if packet and not await device.async_supersede():
-            raise ValueError("The light did not stop its preview. Try again")
+
+        def prepare():
+            check()
+            if device.values.get("mode") not in modes:
+                raise ValueError(f"Select {mode_name} mode on the light first")
+            if baseline is not _ANY_BASELINE and normalize(device.values.get(key)) != baseline:
+                raise ValueError("Schedule changed. Reload it before saving")
+            return build(device.values.get(key), transport, len(device.numbers()))
+
+        expected, packet = prepare()
+        if packet:
+            if not await device.async_supersede():
+                raise ValueError("The light did not stop its preview. Try again")
+            # The light may have reported another mode or schedule meanwhile.
+            expected, packet = prepare()
         if packet and not await _write_schedule_packet(device, packet, transport):
             raise ValueError(device.command_error_message())
         if packet and not await device.async_refresh_state(schedule=key):

@@ -1276,8 +1276,11 @@ class Device:
             )
             return False
 
+        classic = not spp and not facebd
         packets: list[tuple[str, bytes]] = []
-        if self.values.get("mode") != "manual":
+        # A classic light reports the user's mix in Manual mode only; it may never have answered there yet.
+        reported = self._control_readback_revision
+        if self.values.get("mode") != "manual" or (classic and reported["mode"] and not reported["channel_1"]):
             packets.append(
                 (
                     "mode",
@@ -1288,17 +1291,16 @@ class Device:
                     else protocol.old_mode_packet(MODE_TO_CODE["manual"]),
                 )
             )
-        if not self.values.get("led_on_off"):
-            packets.append(
-                (
-                    "power",
-                    protocol.spp_switch_packet(True)
-                    if spp
-                    else protocol.wifi_switch_packet(True)
-                    if facebd
-                    else protocol.old_switch_packet(True),
-                )
+        packets.append(
+            (
+                "power",
+                protocol.spp_switch_packet(True)
+                if spp
+                else protocol.wifi_switch_packet(True)
+                if facebd
+                else protocol.old_switch_packet(True),
             )
+        )
         product = product_from_id(self.product_id)
         packets.append(
             (
@@ -1316,6 +1318,8 @@ class Device:
 
         restore = None
         for kind, packet in packets:
+            if kind == "power" and self.values.get("led_on_off"):
+                continue
             # Snapshot after mode/power readbacks, which may carry a newer mix and drop the old one.
             if kind == "effect" and not self.values.get("effect"):
                 static_channels = self._channel_snapshot()
@@ -1330,9 +1334,13 @@ class Device:
                 return False
             # Each command commits independently; later failure cannot undo it.
             if kind == "mode":
-                if not spp and not facebd and not self._fresh_manual_bank(revisions):
-                    # A classic light reports the user's mix in Manual mode only.
-                    await self.async_refresh_state(manual=True)
+                if classic and not self._fresh_manual_bank(revisions):
+                    # The mode stays as it was, so another attempt reads again.
+                    if not await self.async_refresh_state(manual=True):
+                        self._set_diagnostic_error(
+                            "manual_channels_unavailable", "Unable to read current Manual channels"
+                        )
+                        return False
                 if self._control_readback_revision["mode"] == revisions["mode"]:
                     self.values["mode"] = "manual"
                 elif self.values.get("mode") != "manual":
@@ -1577,7 +1585,10 @@ class Device:
             and all(int(self.values.get(channel, -1)) == value for channel, value in targets.items())
         ):
             _LOGGER.debug("Skipping Fluval channel write because targets are unchanged: %s", targets)
-            self.effect_off_mix = None  # an explicit all-zero request must not be undone by the next On
+            if self.effect_off_mix:
+                self.effect_off_mix = None  # an explicit all-zero request must not be undone by the next On
+                for handler in self.updates_component:
+                    handler()
             return True
 
         if expected_manual_identity is not None and self._manual_identity() != expected_manual_identity:
@@ -2483,6 +2494,8 @@ class Device:
                 ok = False
             if not ok:
                 self._set_diagnostic_error("state_read_failed", "Unable to read current fixture mode")
+        if ok and self._preview_stop_owed and not await self._async_send_preview_stop(DAY_MINUTES - 1):
+            _LOGGER.warning("%s did not take the preview stop; the next command sends it again", self.name)
         return ok
 
     async def _async_send_packet(self, packet: bytes, *, verify: bool = True) -> bool:

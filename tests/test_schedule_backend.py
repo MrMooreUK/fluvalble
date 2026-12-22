@@ -1497,3 +1497,67 @@ def test_schedule_action_is_refused_when_the_light_unloads_meanwhile():
         assert not device.client.sent
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_a_mode_change_reported_while_the_preview_stops_is_refused(transport):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_start_preview()
+        lamp, send = device.client, device.client.send_now
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+
+        async def switched_to_manual(data, **options):
+            await send(data, **options)
+            if data == stop:
+                lamp.mode = lamp.state[protocol.SPP_MODE_KEY if transport == "spp" else protocol.WIFI_MODE_KEY] = 0
+                await lamp.request_state()
+            return True
+
+        lamp.send_now = switched_to_manual
+        with pytest.raises(HomeAssistantError, match="Select Automatic mode"):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert lamp.sent[-1] == stop
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("schedule", ["auto", "professional"])
+def test_card_adds_a_timed_effect_to_a_classic_light_that_reports_none(schedule):
+    """As in FluvalConnect: a schedule without the six effect bytes means none is stored."""
+    device = _storing_device("classic4", mode=1 if schedule == "auto" else 2)
+    device.client.effect = b""
+    asyncio.run(device.async_refresh_state(schedule="active"))
+    payload = asyncio.run(_async_schedule_payload(_FakeHass(device), "entry_1"))
+    assert payload["colour_editor"]["effects"] == []
+    window = {**_THUNDER, "weekdays": ["monday"], "enabled": True}
+    connection = _card(device, schedule="effects", value=[window], baseline=[])
+    connection.send_result.assert_called_once_with(7, {"schedule": [window]})
+
+
+@pytest.mark.parametrize("transport", ["facebd", "spp", "classic4"])
+def test_a_command_sends_a_missed_preview_stop_again_once_connected(transport, caplog):
+    async def run():
+        device = _storing_device(transport)
+        lamp, send = device.client, device.client.send_now
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        for missed in (1, 2):
+            lamp.mode = lamp.state[protocol.SPP_MODE_KEY if transport == "spp" else protocol.WIFI_MODE_KEY] = 1
+            await device.async_start_preview()
+            stops = []
+
+            async def lossy(data, **options):
+                if data == stop:
+                    stops.append(data)
+                    if len(stops) <= missed:
+                        return False
+                return await send(data, **options)
+
+            lamp.send_now = lossy
+            # The command itself still goes through: a light must always be able to go dark.
+            assert await device.async_select_option("mode", "manual")
+            assert len(stops) == 2
+            assert device._preview_stop_owed is (missed == 2)
+            assert ("did not take the preview stop" in caplog.text) is (missed == 2)
+
+    asyncio.run(run())

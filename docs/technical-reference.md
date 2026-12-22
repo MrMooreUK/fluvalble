@@ -72,8 +72,8 @@ fit the corresponding APK controller format.
 
 FACEBD firmware 7 and later stores seven timed-effect windows; other lights
 store one. A weekday is assigned to no more than one window. The product ID selects either the 11-effect catalogue
-or the four-effect subset. Classic status readback exposes only one embedded
-effect slot, which is not presented as complete fixture-confirmed readback.
+or the four-effect subset. A classic Auto or Professional report carries one
+effect slot; as in the app, a report without it means no timed effect is stored.
 
 Writing whole schedules is experimental and comes from the app's code only.
 
@@ -99,7 +99,9 @@ Preview is experimental and comes from the app's code only. FACEBD gets CBOR
 `{119: 0}` and FFF0/SPP `{51: 0}` once, then `1439` to stop or `1440` at the
 natural end. Classic controllers get `68 0B` with 16-bit levels in tenths of a
 percent about every 100 ms, then `68 0C`. A lost connection does not end a preview.
-A stop that did not reach the light is reported and sent again before the next command.
+A stop that did not reach the light is sent again with the next command. **Stop
+preview** and the schedule actions report it; other commands only log it, so a
+light can always be switched off.
 
 FACEBD daylight-saving state is reported through CBOR key `99`. Clock
 synchronization sends the Home Assistant host's UTC offset and Unix time using
