@@ -2,6 +2,7 @@
 
 import logging
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 _LOGGER = logging.getLogger(__name__)
@@ -80,7 +81,7 @@ async def async_load_library(hass, domain_data):
     store = Store(hass, 1, "fluvalble.schedules")
     try:
         domain_data[_LIBRARY] = store, await store.async_load() or {}
-    except OSError:
+    except (OSError, HomeAssistantError):  # Store wraps a disk error in the second one
         # Without the file's content, saving would overwrite it: leave the library out.
         _LOGGER.warning("Unable to load saved Fluval schedules", exc_info=True)
 

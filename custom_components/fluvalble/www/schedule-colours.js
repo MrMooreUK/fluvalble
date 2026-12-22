@@ -39,7 +39,7 @@ class FluvalScheduleColours extends HTMLElement {
   getCardSize(){return 7;}
   isDirty(mode=this.mode){return !same(this.raw[mode],this.draft[mode]);}
   async run(request,apply){
-    const generation=this.loadGeneration;let message;
+    const generation=this.loadGeneration,focused=this.focusKey();let message;
     this.busy=true;this.message='';this.render();
     try{
       const result=await request();
@@ -47,7 +47,11 @@ class FluvalScheduleColours extends HTMLElement {
       message=apply(result);
     }catch(error){if(generation!==this.loadGeneration)return;message=error.message||String(error);}
     this.busy=false;this.message=message||'';this.render();
+    // The button was disabled meanwhile, which drops the focus; the message takes it when the button stays disabled.
+    if(focused&&document.activeElement===document.body)this.focusOn(focused)||this.shadowRoot.querySelector('.message')?.focus();
   }
+  focusKey(){return this.shadowRoot.activeElement?.dataset.key;}
+  focusOn(key){[...this.shadowRoot.querySelectorAll('[data-key]')].find(el=>el.dataset.key===key)?.focus();return this.focusKey();}
   async load(discard=true,refresh=false){
     if(discard&&Object.keys(TABS).some(mode=>this.isDirty(mode))&&!window.confirm('Discard unsaved changes and reload from the light?'))return;
     this.loadGeneration++;
@@ -71,7 +75,7 @@ class FluvalScheduleColours extends HTMLElement {
   }
   store(name,value){
     return this.run(()=>this._hass.callWS({type:'fluvalble/store_schedule',entry_id:this.entry,schedule:this.mode,name,value}),({library})=>{
-      this.library=library;return '“'+name+'” is '+(value?'saved in':'deleted from')+' Home Assistant.';
+      this.library=library;this.chosen=name;return '“'+name+'” is '+(value?'saved in':'deleted from')+' Home Assistant.';
     });
   }
   action(service,message){
@@ -108,7 +112,7 @@ class FluvalScheduleColours extends HTMLElement {
     // whose asynchronous toggle event has not fired yet.
     if(this.renderedEntry===this.entry)for(const bank of this.shadowRoot.querySelectorAll('details[data-bank]'))this.bankOpen[bank.dataset.bank]=bank.open;
     this.renderedEntry=this.entry;
-    const focused=this.shadowRoot.activeElement?.dataset.key;
+    const focused=this.focusKey();
     this.shadowRoot.innerHTML='<style>'+css+'</style><ha-card><header><h2></h2><div class="subtitle">Schedules stored on the light</div></header><nav class="tabs" aria-label="Schedule"></nav><div class="body"></div><footer class="footer"></footer></ha-card>';
     this.shadowRoot.querySelector('h2').textContent=this.config?.title||this.fixture?.name||'Fluval schedule';
     const body=this.shadowRoot.querySelector('.body'),tabs=this.shadowRoot.querySelector('.tabs');
@@ -117,7 +121,7 @@ class FluvalScheduleColours extends HTMLElement {
       const tab=this.button(tabs,label,()=>{this.mode=mode;this.message='';this.render();},false,'tab'+(this.mode===mode?' active':''));
       tab.setAttribute('aria-pressed',String(this.mode===mode));
     }
-    if(this.message)element(body,'div','message',this.message).setAttribute('role','status');
+    if(this.message){const el=element(body,'div','message',this.message);el.setAttribute('role','status');el.tabIndex=-1;}
     const [,title,modes]=TABS[this.mode];
     if(this.fixture?.mode&&!modes.includes(this.fixture.mode))element(body,'p','note','The light is currently in '+this.fixture.mode+' mode. These tabs only select what to view; they do not change the light’s mode. Select '+modes.join(' or ')+' on the device mode control before saving here.');
     if(!this.entry)element(body,'div','empty muted','Choose a Fluval light in this card’s visual configuration to get started.');
@@ -134,7 +138,7 @@ class FluvalScheduleColours extends HTMLElement {
       element(body,'p','note','Changes stay here until saved. Times use the light’s local clock.'+(this.mode==='auto'?' Sunrise and sunset can last up to four hours.':''));
     }
     this.updateFooter();
-    if(focused)[...this.shadowRoot.querySelectorAll('[data-key]')].find(el=>el.dataset.key===focused)?.focus();
+    if(focused)this.focusOn(focused);
   }
   renderLibrary(body){
     const kind=this.mode,draft=this.draft[kind];let loaded='',saved=false;
@@ -143,14 +147,14 @@ class FluvalScheduleColours extends HTMLElement {
       const entries=Object.entries(this.library[group][kind]);if(!entries.length)continue;
       const options=element(select,'optgroup');options.label=label;
       for(const [name,schedule] of entries){
-        const match=!loaded&&same(draft,schedule);if(match){loaded=name;saved=group==='saved';}
+        const match=same(draft,schedule)&&(!loaded||name===this.chosen&&name!==loaded);if(match){loaded=name;saved=group==='saved';}
         const option=new Option(name,name,match,match);option.schedule=schedule;options.append(option);
       }
     }
     select.onchange=()=>{
       const {schedule,text}=select.selectedOptions[0];
       if(schedule&&(!this.isDirty()||window.confirm('Discard unsaved changes and load “'+text+'”?'))){
-        this.draft[kind]=structuredClone(schedule);this.selected=0;
+        this.draft[kind]=structuredClone(schedule);this.selected=0;this.chosen=text;
         if(kind==='auto'&&!this.fixture.night_shutoff)this.draft.auto.sleep=null;
         this.message='“'+text+'” is loaded here. Press Save changes to store it on the light.';
       }
@@ -159,7 +163,7 @@ class FluvalScheduleColours extends HTMLElement {
     const actions=element(body,'div','actions');
     this.button(actions,'Save as…',()=>{
       const name=window.prompt('Name for this schedule',saved?loaded:'')?.trim();
-      if(name&&(!(name in this.library.saved[kind])||window.confirm('Replace the saved schedule “'+name+'”?')))this.store(name,draft);
+      if(name&&(!Object.hasOwn(this.library.saved[kind],name)||window.confirm('Replace the saved schedule “'+name+'”?')))this.store(name,draft);
     });
     this.button(actions,'Delete saved',()=>{if(window.confirm('Delete the saved schedule “'+loaded+'”? The light keeps its schedule.'))this.store(loaded,null);},!saved);
   }

@@ -2251,7 +2251,7 @@ class Device:
                 # Read the selected mode's complete packet, including weather
                 # windows. Never reuse an inactive mode's older forecast.
                 self._reported_schedule_points.clear()
-                self.values["native_effect_schedule"] = []
+                self.values["native_effect_schedule"] = None
                 self.diagnostics["native_schedule_protocol"] = "classic"
                 await self._async_read_schedule_projection("classic")
             else:
@@ -2845,7 +2845,7 @@ class Device:
         # A classic packet describes just one mode. Keep its schedule and
         # effect windows together; inactive-mode forecasts are not reusable.
         self._reported_schedule_points.clear()
-        self.values["native_effect_schedule"] = []
+        self.values["native_effect_schedule"] = None
 
         if self.values["mode"] == "manual":
             self.values["led_on_off"] = bool(decoded["power"])

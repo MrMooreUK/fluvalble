@@ -1286,11 +1286,21 @@ def test_named_schedules_are_kept_per_product_without_using_the_light():
     assert not device.client.sent
 
 
-def test_unreadable_library_is_not_overwritten():
+@pytest.mark.parametrize("error", [OSError, HomeAssistantError])
+def test_unreadable_library_is_not_overwritten(error):
     device = _storing_device("facebd")
-    with patch("homeassistant.helpers.storage.Store.async_load", AsyncMock(side_effect=OSError)):
+    with patch("homeassistant.helpers.storage.Store.async_load", AsyncMock(side_effect=error)):
         connection = _card(device, command=3, schedule="auto", name="Evening", value=None)
     assert "could not be loaded" in connection.send_error.call_args.args[2]
+
+
+def test_classic_manual_mode_does_not_report_an_empty_effect_list():
+    """A classic light does not send its timed effect in manual mode, so it is unknown, not gone."""
+    device = _storing_device("classic4", mode=0)
+    asyncio.run(device.async_refresh_state(schedule="active"))
+    payload = asyncio.run(_async_schedule_payload(_FakeHass(device), "entry_1"))
+    assert device.values["mode"] == "manual"
+    assert payload["colour_editor"]["effects"] is None
 
 
 def test_unchanged_invalid_times_do_not_block_a_colour_change():
