@@ -1285,6 +1285,10 @@ def test_named_schedules_are_kept_per_product_without_using_the_light():
     assert store("Evening", None) == {"auto": {}, "professional": {}}
     assert not device.client.sent
 
+    # A light that has not been read yet: its night shutoff is unknown, not missing.
+    late = {**schedule, "sleep": {"hour": 23, "minute": 0}}
+    assert store("Late", late, device=_storing_device("classic4"))["auto"] == {"Late": late}
+
 
 @pytest.mark.parametrize("error", [OSError, HomeAssistantError])
 def test_unreadable_library_is_not_overwritten(error):

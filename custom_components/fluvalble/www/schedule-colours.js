@@ -65,7 +65,10 @@ class FluvalScheduleColours extends HTMLElement {
     let timer;return Promise.race([this._hass.callWS(message),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('The fixture request timed out. Try Reload when the light is available.')),timeout);})]).finally(()=>clearTimeout(timer));
   }
   async save(){
-    if([...this.shadowRoot.querySelectorAll('input[type=time]')].some(input=>!input.reportValidity()))return;
+    if([...this.shadowRoot.querySelectorAll('input[type=time]')].some(input=>{
+      const bank=input.checkValidity()?null:input.closest('details');if(bank)bank.open=true;
+      return !input.reportValidity();
+    }))return;
     const mode=this.mode,point=this.draft.professional?.[this.selected];
     await this.run(()=>this._hass.callWS({type:'fluvalble/save_schedule',entry_id:this.entry,schedule:mode,value:this.draft[mode],baseline:this.raw[mode]}),({schedule})=>{
       this.raw[mode]=schedule;this.draft[mode]=structuredClone(schedule);
@@ -161,9 +164,11 @@ class FluvalScheduleColours extends HTMLElement {
       this.render();
     };
     const actions=element(body,'div','actions');
-    this.button(actions,'Save as…',()=>{
-      const name=window.prompt('Name for this schedule',saved?loaded:'')?.trim();
-      if(name&&(!Object.hasOwn(this.library.saved[kind],name)||window.confirm('Replace the saved schedule “'+name+'”?')))this.store(name,draft);
+    this.button(actions,'Save as…',async()=>{
+      const name=window.prompt('Name for this schedule',saved?loaded:'')?.trim();if(!name)return;
+      // Another browser may have saved this name since the card loaded.
+      await this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry},10000),data=>{this.library=data.library;});
+      if(!this.message&&(!Object.hasOwn(this.library.saved[kind],name)||window.confirm('Replace the saved schedule “'+name+'”?')))this.store(name,draft);
     });
     this.button(actions,'Delete saved',()=>{if(window.confirm('Delete the saved schedule “'+loaded+'”? The light keeps its schedule.'))this.store(loaded,null);},!saved);
   }
@@ -221,7 +226,7 @@ class FluvalScheduleColours extends HTMLElement {
         const on=item.weekdays.includes(day),taken=items.some(other=>other!==item&&other.weekdays.includes(day));
         this.toggle(days,day[0].toUpperCase()+day.slice(1,3),on,checked=>{item.weekdays=DAYS.filter(d=>d===day?checked:item.weekdays.includes(d));},name+' '+day,taken&&!on);
       }
-      if(limit>1)this.button(box,'Delete',()=>{items.splice(i,1);this.render();}).setAttribute('aria-label','Delete '+name);
+      if(limit>1){const el=this.button(box,'Delete',()=>{items.splice(i,1);this.render();});el.dataset.key='Delete '+name;el.setAttribute('aria-label',el.dataset.key);}
     });
     if(items.length<limit)this.button(element(body,'div','actions'),'Add timed effect',()=>{items.push({start:'20:00',end:'20:30',effect:this.fixture.effect_options[0],weekdays:[],enabled:true});this.render();});
     element(body,'p','note',limit>1?'The light stores up to '+limit+' timed effects, with each weekday in one of them only.':'The light stores one timed effect. It can be switched off, not deleted.');

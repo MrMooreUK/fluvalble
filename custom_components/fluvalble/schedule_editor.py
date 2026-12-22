@@ -264,7 +264,8 @@ async def async_setup_editor(hass):
         async def save(device, _options):
             kind, value = msg["schedule"], msg["value"]
             if value is not None:
-                stored = device.values.get(_SCHEDULES[kind][0])
+                # Before the first read it is unknown whether the light has a night shutoff: do not refuse one.
+                stored = device.values.get(_SCHEDULES[kind][0]) or {"sleep_off": None}
                 value, _ = whole_schedule(
                     kind, value, stored, transport=_transport(device), channel_count=len(device.numbers())
                 )
