@@ -378,13 +378,19 @@ def decode_old_auto_schedule(body: bytes, *, channel_count: int) -> dict[str, An
     sunset_ramp = (sunset_end - sunset_start) % 1440
     if sunrise_ramp > 240 or sunset_ramp > 240:
         return None
-    return {
+    result = {
         "sunrise": _ramp_dict(sunrise_start, sunrise_ramp),
         "sunset": _ramp_dict(sunset_end, sunset_ramp),
         "sleep": sleep,
         "day_levels": day_levels,
         "night_levels": night_levels,
     }
+    if remainder in (3, 9) and sleep is None:
+        # The lamp has a shutoff block that is off. A write must keep the block,
+        # so report it (with its stored time); no key means no block at all.
+        stored = _checked_minute(body[offset + 1], body[offset + 2])
+        result["sleep_off"] = None if stored is None else {"hour": stored // 60, "minute": stored % 60}
+    return result
 
 
 def decode_old_pro_schedule(body: bytes, *, channel_count: int) -> list[dict[str, Any]] | None:

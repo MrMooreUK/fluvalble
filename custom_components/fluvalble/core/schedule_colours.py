@@ -14,6 +14,7 @@ def editor_schedule(schedule: Any) -> Any:
     """
     result = deepcopy(schedule)
     if isinstance(result, dict):
+        result.pop("sleep_off", None)  # classic wire detail; shutoff off reads as sleep None
         for name in ("sunrise", "sunset", "sleep"):
             value = result.get(name)
             if isinstance(value, str):
@@ -91,8 +92,12 @@ def colour_packet(
         payload.extend(edited["day_levels"])
         payload.extend((times[2] // 60, times[2] % 60, times[3] // 60, times[3] % 60))
         payload.extend(edited["night_levels"])
-        if edited.get("sleep") is not None:
-            payload.extend((1, edited["sleep"]["hour"], edited["sleep"]["minute"]))
+        sleep = edited.get("sleep")
+        if sleep is not None:
+            payload.extend((1, sleep["hour"], sleep["minute"]))
+        elif schedule.get("sleep") is not None or "sleep_off" in schedule:
+            stored = schedule.get("sleep") or schedule["sleep_off"] or {"hour": 22, "minute": 0}
+            payload.extend((0, stored["hour"], stored["minute"]))
         return protocol.old_packet(bytes(payload))
     return _professional_packet(edited, transport=transport, channel_count=channel_count)
 
