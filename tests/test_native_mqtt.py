@@ -538,7 +538,7 @@ async def test_mqtt_downlink_allows_only_property_messages(broker):
         ("property_set;url:http", b"x"),
         ("property_set", protocol.cbor_map({200: "http://example.invalid/fw.bin"})),
         ("property_set", protocol.cbor_map({104: True, 201: "ota"})),
-        ("property_set", protocol.cbor_map({123: 1})),
+        ("property_set", protocol.cbor_map({124: 1})),
         ("property_set", protocol.cbor_map({104: "find"})),
         ("property_set", protocol.cbor_map({52: "not-find"})),
         ("property_set", protocol.cbor_map({114: ["unexpected"]})),
