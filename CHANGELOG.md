@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Read timed-weather weekdays Sunday first, matching FluvalConnect.
+
 ## [0.0.19] - 2026-12-23
 
 ### Added
