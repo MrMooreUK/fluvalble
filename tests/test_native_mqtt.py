@@ -13,7 +13,7 @@ import pytest
 from custom_components.fluvalble.config_flow import ConfigFlow, OptionsFlowHandler
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.entity import FluvalEntity
-from custom_components.fluvalble.core.mqtt_client import MqttClient, decode_uplink, native_topic
+from custom_components.fluvalble.core.mqtt_client import MqttClient, _valid_property_set, decode_uplink, native_topic
 from custom_components.fluvalble.core.mqtt_device import MqttDevice
 from custom_components.fluvalble.core.mqtt_provisioning import broker_frame, provisioning_wifi_mac, wifi_frame
 
@@ -988,3 +988,8 @@ async def test_provisioning_does_not_accept_old_broker_notification(monkeypatch)
             ),
             0.1,
         )
+
+
+@pytest.mark.parametrize("state", [{119: 1439}, {123: bytes((0x80, 20, 0, 20, 30, 1))}])
+def test_preview_and_timed_effect_keys_may_be_published(state):
+    assert _valid_property_set(protocol.cbor_map(state))

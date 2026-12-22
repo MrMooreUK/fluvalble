@@ -23,7 +23,7 @@ CONF_WIFI_MAC = "wifi_mac"
 NATIVE_MQTT_PRODUCT_ID = 532
 MAX_MESSAGE_BYTES = 16384
 STATE_TIMEOUT = 5.0
-_WRITABLE_KEYS = frozenset({52, 99, 101, 102, 103, 104, 109, *range(110, 119), 120, 121, 122})
+_WRITABLE_KEYS = frozenset({52, 99, 101, 102, 103, 104, 109, *range(110, 124)})
 _LOGGER = logging.getLogger(__name__)
 
 
