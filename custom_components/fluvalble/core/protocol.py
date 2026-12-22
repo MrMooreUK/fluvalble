@@ -626,7 +626,8 @@ def decode_spp_effect_schedule(
 ) -> list[dict[str, Any]] | None:
     """Decode the current FFF0/SPP key-15 timed-effect schedule."""
     blob = data.get(SPP_EFFECT_SCHEDULE_KEY)
-    if not isinstance(blob, bytes) or len(blob) != SPP_MAX_EFFECT_WINDOWS * 6:
+    # The app writes one 6-byte record and accepts any reply holding whole records.
+    if not isinstance(blob, bytes) or len(blob) < 6:
         return None
     return _decode_effect_schedule_blob(
         blob,
