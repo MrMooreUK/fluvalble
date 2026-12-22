@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 import inspect
 import logging
 from dataclasses import dataclass, field
@@ -1152,8 +1153,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> b
 
     if isinstance(runtime, FluvalRuntimeData) and runtime.device is not None:
         runtime.device.cancel_reachability_refresh()
-        if getattr(runtime.device, "preview_running", False):
-            await runtime.device.async_stop_preview()
+        # Also waits for a preview that is still starting, but not for a stuck command.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(10):
+                await runtime.device.async_stop_preview()
         await runtime.device.async_cancel_channel_mode_restore()
         client = runtime.device.client
         if client is not None:

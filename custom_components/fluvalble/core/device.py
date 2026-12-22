@@ -341,12 +341,12 @@ class Device:
     async def async_start_preview(self) -> None:
         """Show the programmed day in about 43 s; raise ValueError when refused."""
         async with self.command_transaction():
-            self.cancel_channel_mode_restore()
             if not await self._async_prepare_command(refresh_state=True) or self.client is None:
                 raise ValueError(self.command_error_message())
             mode = self.values.get("mode")
             if mode not in ("automatic", "professional"):
                 raise ValueError("Select Automatic or Professional mode on the light before previewing")
+            self.cancel_channel_mode_restore()
             curve: tuple[tuple[int, tuple[int, ...]], ...] = ()
             if self._uses_wifi_protocol() or self._uses_spp_protocol():
                 if not await self._async_send_preview(self._preview_packet(0)):

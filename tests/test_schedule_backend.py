@@ -16,6 +16,7 @@ from custom_components.fluvalble import (
     SERVICE_SAVE_MANUAL_PRESET,
     SERVICE_SET_CHANNELS,
     _register_services,
+    async_unload_entry,
     _validate_manual_preset_slot,
     _native_schedule_readback,
     _normalize_effect_schedule,
@@ -687,9 +688,57 @@ def test_preview_refuses_manual_mode_without_sending():
     async def run():
         device = _preview_device("spp")
         device.values["mode"] = "manual"
+        # A pending return to Automatic must survive the refusal.
+        device._channel_restore_mode = "automatic"
+        device._channel_restore_task = pending = asyncio.create_task(asyncio.sleep(60))
         with pytest.raises(ValueError, match="Automatic or Professional"):
             await device.async_start_preview()
         assert not device.client.sent and not device.preview_running
+        assert device._channel_restore_mode == "automatic" and not pending.cancelling()
+
+    asyncio.run(run())
+
+
+def _unload(device):
+    entry = SimpleNamespace(entry_id="entry_1", runtime_data=FluvalRuntimeData(device=device))
+    device.client.stop = AsyncMock()
+    hass = SimpleNamespace(
+        data={DOMAIN: {"entry_1": entry.runtime_data}},
+        config_entries=SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)),
+    )
+    return async_unload_entry(hass, entry)
+
+
+@pytest.mark.parametrize("transport", ["facebd", "classic4"])
+def test_unload_stops_a_preview_that_is_still_starting(transport):
+    async def run():
+        device = _preview_device(transport)
+
+        async def slow_connect():
+            await asyncio.sleep(0.05)
+            return True
+
+        device._async_ensure_client = slow_connect
+        start = asyncio.create_task(device.async_start_preview())
+        await asyncio.sleep(0)
+        assert await _unload(device)
+        await start
+        assert not device.preview_running
+        assert device.client.sent[-1] == (
+            _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        )
+
+    asyncio.run(run())
+
+
+def test_unload_does_not_wait_for_a_stuck_command():
+    async def run():
+        device = _preview_device("facebd")
+        timeout = asyncio.timeout
+        async with device.command_transaction():
+            with patch("custom_components.fluvalble.asyncio.timeout", lambda _: timeout(0.01)):
+                assert await asyncio.create_task(_unload(device))
+        device.client.stop.assert_awaited_once()
 
     asyncio.run(run())
 
