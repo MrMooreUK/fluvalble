@@ -2686,3 +2686,31 @@ def test_ble_ping_loop_calls_the_heartbeat():
         assert calls == [1]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("product_id", [328, 545, 532])
+def test_a_clock_change_during_the_sync_is_sent_afterwards(product_id):
+    async def run():
+        device = _make_device(product_id=product_id)
+        hours = 2
+        device._local_now = lambda: datetime(2026, 3, 29, 3, tzinfo=timezone(timedelta(hours=hours)))
+
+        async def read():
+            nonlocal hours
+            hours = 3
+            return True
+
+        device.client = SimpleNamespace(
+            command_write_uuid="facebd02" if product_id == 532 else "00001001",
+            spp_transport=product_id == 545,
+            ensure_connected=AsyncMock(return_value=True),
+            request_state=read,
+            observed_state={protocol.WIFI_TZ_OFFSET_KEY: 120},
+        )
+        device._async_send_packet = AsyncMock(return_value=True)
+        assert await device.async_sync_clock()
+        assert device._clock_resync_due()
+        assert await device.async_sync_clock(force=True)
+        assert not device._clock_resync_due()
+
+    asyncio.run(run())

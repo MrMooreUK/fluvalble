@@ -966,7 +966,7 @@ def test_mix_set_in_the_app_replaces_the_one_remembered_for_an_effect():
         await entity.async_turn_off()
         packets.clear()
         await entity.async_turn_on()
-        assert protocol.old_all_zone_packet([20, 40, 60, 80]) not in packets
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([90, 0, 0, 0])]
 
     asyncio.run(scenario())
 

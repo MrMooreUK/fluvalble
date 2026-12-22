@@ -1575,6 +1575,7 @@ def test_a_command_sends_a_missed_preview_stop_again_once_connected(transport, c
     [
         ("mqtt", "auto", {"day_levels": [101] * 4}, "0 to 100"),
         ("spp", "auto", {"sunset": {"hour": 8, "minute": 0, "ramp": 60}}, "touch or overlap"),
+        ("mqtt", "auto", {"sleep": {"hour": 23, "minute": 0, "ramp": 15}}, "hour and minute"),
         ("classic5", "professional", 11, "4 to 10 timepoints"),
         ("facebd", "professional", 13, "4 to 12 timepoints"),
         ("spp", "effects", [_THUNDER, {**_THUNDER, "weekdays": ["friday"]}], "at most 1 timed"),
@@ -1653,12 +1654,14 @@ def test_a_failed_classic_preview_frame_ends_the_preview_on_the_light(stop_fails
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("seen", [False, True])
 @pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
-def test_reload_of_the_effects_tab_waits_for_the_effects(transport):
+def test_reload_of_the_effects_tab_waits_for_the_effects(transport, seen):
     async def run():
         device = _storing_device(transport)
-        await device.async_refresh_state(schedule="active")
-        assert device.values["native_effect_schedule"] == []
+        if seen:
+            await device.async_refresh_state(schedule="active")
+            assert device.values["native_effect_schedule"] == []
         lamp, request = device.client, device.client.request_state
         key = protocol.SPP_EFFECT_SCHEDULE_KEY if transport == "spp" else protocol.WIFI_SCHEDULED_EFFECT_KEY
         lamp.state[key] = bytes((0x8A, 20, 0, 20, 30, 3))
@@ -1675,6 +1678,14 @@ def test_reload_of_the_effects_tab_waits_for_the_effects(transport):
         assert payload["refresh_ok"] is True
         assert [window["start"] for window in payload["colour_editor"]["effects"]] == ["20:00"]
 
+        # Once reported, a reload without them failed; a light that never reports them still shows the rest.
+        del lamp.state[key]
+        lamp.request_state = request
+        for last, ok in ((device.values["native_effect_schedule"], False), (None, True)):
+            device.values["native_effect_schedule"] = last
+            payload = await _async_schedule_payload(_FakeHass(device), "entry_1", refresh=True, schedule="effects")
+            assert payload["refresh_ok"] is ok
+
     asyncio.run(run())
 
 
@@ -1686,6 +1697,10 @@ def test_unused_effect_windows_do_not_fail_the_readback():
         assert protocol.state_mismatches({key: window + other}, {key: window})
         assert protocol.state_mismatches({key: bytes(42)}, {key: window})
         assert protocol.state_mismatches({}, {key: bytes(6)})
+        assert protocol.state_mismatches({key: b""}, {key: bytes(6)})
+        assert protocol.state_mismatches({key: window + b"\0"}, {key: window})
+    assert protocol.decode_wifi_effect_schedule({123: b""}) is None
+    assert protocol.decode_spp_effect_schedule({15: b""}) is None
     assert protocol.state_mismatches({117: bytes(4)}, {117: bytes(5)})
 
 

@@ -322,6 +322,8 @@ def _check_auto_times(times: dict[str, Any], stored: dict[str, Any]) -> None:
         raise ValueError("Sunrise and sunset must not touch or overlap")
     if times["sleep"] is None:
         return
+    if not isinstance(times["sleep"], dict) or set(times["sleep"]) != {"hour", "minute"}:
+        raise ValueError("Provide the hour and minute of the night shutoff")
     sleep, night = (_clock_minute(times["sleep"]) - end) % 1440, (start - end) % 1440
     if sleep > night or (sleep == 0 and changed != {"sunrise"}) or (sleep == night and changed != {"sunset"}):
         raise ValueError("Sleep must be after sunset and before sunrise")

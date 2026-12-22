@@ -928,8 +928,21 @@ async def test_native_clock_syncs_each_connection_and_after_offset_change(broker
         d.client._broker_status(False)
         assert await writes() == (clock_then_offset, [60])
 
-        # A light that splits its reply, with the offset key in the last map.
+        # A light that names the offset key only in the first reply of a connection.
+        d.client._broker_status(False)
         answer = broker.async_publish.side_effect
+
+        async def once(hass, topic, payload, **kwargs):
+            await answer(hass, topic, payload, **kwargs)
+            if "type:property_get" in payload:
+                broker.state.pop(protocol.WIFI_TZ_OFFSET_KEY, None)
+
+        broker.async_publish.side_effect = once
+        assert await writes() == (clock_then_offset, [60])
+
+        # A light that splits its reply, with the offset key in the last map.
+        d.client._broker_status(False)
+        broker.state[protocol.WIFI_TZ_OFFSET_KEY] = 0
 
         async def split(hass, topic, payload, **kwargs):
             if "type:property_set" in payload:

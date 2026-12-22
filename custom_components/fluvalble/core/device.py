@@ -241,7 +241,9 @@ class Device:
         self._clock_sync_started = False
         self._clock_sync_offset: timedelta | None = None
         self._clock_resync_task: asyncio.Task[None] | None = None
-        # The light has not reported the offset key that the app answers with the timezone.
+        self._clock_sent_offset: timedelta | None = None
+        # The app answers the light's offset key with the timezone: seen on this connection, or still to come.
+        self._offset_reported = False
         self._offset_awaited = False
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
@@ -753,7 +755,7 @@ class Device:
             # Allow clock sync again on the next successful connect (#8).
             self._clock_synced = False
             self._clock_sync_started = False
-            self._offset_awaited = False
+            self._offset_reported = self._offset_awaited = False
             self._schedule_reachability_refresh()
 
         for handler in self.updates_connect:
@@ -2399,14 +2401,16 @@ class Device:
 
     async def _async_send_clock_command(self) -> bool:
         """Send only the fixture clock command used before the APK state read."""
+        now = self._local_now()
+        self._clock_sent_offset = now.utcoffset()
         if self._uses_wifi_protocol():
-            packet = protocol.wifi_clock_packet(self._local_now())
+            packet = protocol.wifi_clock_packet(now)
         elif self._uses_spp_protocol():
             # FluvalConnect treats current Plant and Reef fixtures as mesh
             # lights and writes the raw clock frame to their FFF2 endpoint.
-            packet = protocol.mesh_clock_packet(self._local_now())
+            packet = protocol.mesh_clock_packet(now)
         else:
-            packet = protocol.old_clock_packet(self._local_now())
+            packet = protocol.old_clock_packet(now)
         return await self._async_send_packet(packet, verify=False)
 
     async def _async_send_offset(self) -> bool:
@@ -2421,13 +2425,14 @@ class Device:
         """Apply the APK's FACEBD timezone follow-up and record completion."""
         if self._uses_wifi_protocol():
             # A split reply can bring the offset key later; _decode_wifi_update then sends the timezone.
-            self._offset_awaited = protocol.WIFI_TZ_OFFSET_KEY not in state
+            self._offset_awaited = not self._offset_reported and protocol.WIFI_TZ_OFFSET_KEY not in state
             if not self._offset_awaited and not await self._async_send_offset():
                 return False
 
         self._clock_synced = True
         self._clock_sync_started = False
-        self._clock_sync_offset = self._local_now().utcoffset()
+        # Of the time that was sent: the summer/winter change may have come since.
+        self._clock_sync_offset = self._clock_sent_offset
         self.diagnostics.update(
             {
                 "status": "clock_synced",
@@ -2931,8 +2936,11 @@ class Device:
 
         mode = int(decoded["mode"])
         body = decoded["body"]
+        static_mix = None
         if self.values.get("mode") != MODES[mode]:
             self._scheduled_power_off = False
+        elif MODES[mode] == "manual" and not self.values.get("effect") and any(self._channel_values()):
+            static_mix = self._channel_snapshot()
         self.values["mode"] = MODES[mode]
         self._control_readback_revision["mode"] += 1
         self.diagnostics["native_schedule_protocol"] = "classic"
@@ -2965,6 +2973,8 @@ class Device:
             # A lit mix without an effect is newer than any mix remembered for one.
             if not decoded["effect_id"] and any(channels):
                 self._effect_restore_channels = self.effect_off_mix = None
+            elif not self.effect_off_mix:
+                self._keep_effect_mix(static_mix)  # an effect started in the app
         elif self.values["mode"] == "automatic":
             auto_schedule = protocol.decode_old_auto_schedule(body, channel_count=channel_count)
             self._record_native_schedule_readback(protocol_name="classic", auto=auto_schedule)
@@ -3001,8 +3011,10 @@ class Device:
         if protocol.WIFI_FIRMWARE_VERSION_KEY in data:
             updated = self._store_firmware_version(data[protocol.WIFI_FIRMWARE_VERSION_KEY]) or updated
 
-        if self._offset_awaited and protocol.WIFI_TZ_OFFSET_KEY in data:
-            self._schedule_clock_resync(offset_reported=True)
+        if protocol.WIFI_TZ_OFFSET_KEY in data:
+            self._offset_reported = True
+            if self._offset_awaited:
+                self._schedule_clock_resync(offset_reported=True)
 
         if protocol.WIFI_MODE_KEY in data:
             mode = data[protocol.WIFI_MODE_KEY]

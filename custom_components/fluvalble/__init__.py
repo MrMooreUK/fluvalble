@@ -1066,10 +1066,11 @@ async def _async_schedule_payload(
         try:
             async with asyncio.timeout(30):
                 refresh_ok = bool(device is not None and await device.async_refresh_state(schedule="active"))
-                key, modes, _ = _SCHEDULES["effects"]
-                # Timed effects can arrive after the active schedule; a light that never sent any is not asked.
-                if refresh_ok and schedule == "effects" and device.values.get(key) is not None:
-                    refresh_ok = await device.async_refresh_state(schedule=key, modes=modes)
+                # Timed effects can arrive after the active schedule.
+                if refresh_ok and schedule == "effects" and device.effect_window_limit():
+                    key, modes, _ = _SCHEDULES[schedule]
+                    never_reported = device.values.get(key) is None
+                    refresh_ok = await device.async_refresh_state(schedule=key, modes=modes) or never_reported
         except TimeoutError:
             refresh_ok = False
     return {

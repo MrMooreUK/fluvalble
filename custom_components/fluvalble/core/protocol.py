@@ -629,7 +629,7 @@ def decode_spp_effect_schedule(
     """Decode the current FFF0/SPP key-15 timed-effect schedule."""
     blob = data.get(SPP_EFFECT_SCHEDULE_KEY)
     # The app writes one 6-byte record and accepts any reply holding whole records.
-    if not isinstance(blob, bytes) or len(blob) < 6:
+    if not isinstance(blob, bytes):
         return None
     return _decode_effect_schedule_blob(
         blob,
@@ -645,7 +645,7 @@ def _decode_effect_schedule_blob(
     maximum_effect_id: int,
 ) -> list[dict[str, Any]] | None:
     """Decode the APK's shared six-byte timed-effect window records."""
-    if len(blob) % 6 or len(blob) > maximum * 6:
+    if not blob or len(blob) % 6 or len(blob) > maximum * 6:
         return None
     windows = []
     for offset in range(0, len(blob), 6):
@@ -691,8 +691,10 @@ def state_mismatches(
 
     def used(key: int, value: Any) -> Any:
         # Unused timed-effect windows are zero; a light may report more of them than were written.
-        effects = key in (WIFI_SCHEDULED_EFFECT_KEY, SPP_EFFECT_SCHEDULE_KEY) and isinstance(value, bytes)
-        return value.rstrip(b"\0") if effects else value
+        if key in (WIFI_SCHEDULED_EFFECT_KEY, SPP_EFFECT_SCHEDULE_KEY) and isinstance(value, bytes):
+            while len(value) > 6 and value.endswith(bytes(6)):
+                value = value[:-6]
+        return value
 
     return {
         key: {"expected": value, "confirmed": confirmed}
