@@ -91,6 +91,7 @@ class Client:
         ready_callback: Callable[[], Awaitable[None]] | None = None,
         state_ready_callback: StateReadyCallback | None = None,
         state_validator: Callable[[dict[int, object]], bool] | None = None,
+        heartbeat_callback: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the client."""
         self.device = device
@@ -101,6 +102,7 @@ class Client:
         self.ready_callback = ready_callback
         self.state_ready_callback = state_ready_callback
         self.state_validator = state_validator
+        self.heartbeat_callback = heartbeat_callback
         self._ping_interval = ping_interval
         self._active_time = active_time
 
@@ -673,6 +675,8 @@ class Client:
 
                 # heartbeat loop
                 while time.time() < self.ping_time and not self._stopping and client is self.client:
+                    if self.heartbeat_callback:
+                        self.heartbeat_callback()
                     if self.wake_read_uuid:
                         with contextlib.suppress(BleakError):
                             await client.read_gatt_char(self.wake_read_uuid)

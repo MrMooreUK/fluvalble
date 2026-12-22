@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - Read timed-weather weekdays Sunday first, matching FluvalConnect.
+- Synchronize MQTT fixture clocks after reconnect and live UTC-offset changes.
 
 ## [0.0.19] - 2026-12-23
 

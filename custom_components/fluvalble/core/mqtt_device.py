@@ -39,6 +39,11 @@ class MqttDevice(Device):
             handler()
         for handler in self.updates_component:
             handler()
+        # Every successful MQTT read lands here: the first one of a connection syncs.
+        self._schedule_clock_resync()
+
+    def _clock_resync_due(self) -> bool:
+        return not self._clock_synced or super()._clock_resync_due()
 
     async def _async_ensure_client(self) -> bool:
         return self.client is not None
