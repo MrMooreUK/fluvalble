@@ -24,7 +24,9 @@ from custom_components.fluvalble import (
 )
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
-from custom_components.fluvalble.core.schedule_colours import EFFECT_WEEKDAYS
+from custom_components.fluvalble.core.schedule_colours import EFFECT_WEEKDAYS, editor_schedule
+from custom_components.fluvalble.schedule_editor import async_save_schedule
+from custom_components.fluvalble.schedule_library import factory_schedules
 
 
 class _FakeHass:
@@ -499,7 +501,7 @@ def test_readback_payload_does_not_load_or_write_local_schedules():
     device.async_refresh_state = AsyncMock(return_value=True)
     hass = _FakeHass(device)
     payload = asyncio.run(_async_schedule_payload(hass, "entry_1"))
-    assert set(payload) == {"entry_id", "fixture", "refresh_ok", "colour_editor"}
+    assert set(payload) == {"entry_id", "fixture", "refresh_ok", "colour_editor", "library"}
     device.async_refresh_state.assert_not_awaited()
     payload = asyncio.run(_async_schedule_payload(hass, "entry_1", refresh=True))
     device.async_refresh_state.assert_awaited_once_with(schedule="active")
@@ -883,13 +885,16 @@ def test_auto_schedule_action_writes_the_whole_schedule(transport):
         classic = bytes((0x68, 0x07, 7, 0, 8, 0)) + day + bytes((19, 0, 20, 0)) + night
         expected = {
             "classic": [protocol.old_packet(classic + block) for block in (b"\0\x16\0", b"\1\x17\0", b"\0\x17\0")],
+            # Current lights get only what changes; the night shutoff was off already.
             "facebd": [
-                protocol.cbor_map({114: [420, 480], 115: [1140, 1200], 116: sleep, 117: day, 118: night})
-                for sleep in (0xFFFF, 1380, 0xFFFF)
+                protocol.cbor_map({114: [420, 480], 115: [1140, 1200], 117: day, 118: night}),
+                protocol.cbor_map({116: 1380}),
+                protocol.cbor_map({116: 0xFFFF}),
             ],
             "spp": [
-                protocol.spp_command({8: b"\7\0\x3c", 9: b"\x14\0\x3c", 10: sleep, 11: day, 12: night})
-                for sleep in (b"\xff\xff", b"\x17\0", b"\xff\xff")
+                protocol.spp_command({8: b"\7\0\x3c", 9: b"\x14\0\x3c", 11: day, 12: night}),
+                protocol.spp_command({10: b"\x17\0"}),
+                protocol.spp_command({10: b"\xff\xff"}),
             ],
         }
         expected["mqtt"] = expected["facebd"]
@@ -982,6 +987,10 @@ def test_effect_schedule_action_sets_switches_off_and_deletes(transport, firmwar
         else:
             assert lamp.sent[-1] == frame(bytes((0x0A, 20, 0, 20, 30, effect)))
             assert _native_schedule_readback(device)["effects"] == [{**stored, "enabled": False}]
+            # An effect the light should not have cannot be written back.
+            with patch.object(device, "effect_list", return_value=["Lunar"]):
+                with pytest.raises(HomeAssistantError, match="no effect named Sun and lightning"):
+                    await _act(device, "set_native_effect_schedule", windows=[])
         assert device.values["mode"] == "automatic"
 
     asyncio.run(run())
@@ -1018,7 +1027,7 @@ def test_effect_schedule_action_refuses_before_sending(transport, windows, messa
         ({"sunrise": "19:00"}, "touch or overlap"),
         ({"sunrise": "18:00"}, "touch or overlap"),
         ({"sunrise": "20:00"}, "touch or overlap"),
-        ({"sunrise_ramp": 241}, "ramp"),
+        ({"sunrise_ramp": 241}, "0 to 240 minutes"),
         ({"sleep": "20:00"}, "after sunset and before sunrise"),
         ({"sleep": "19:30"}, "after sunset and before sunrise"),
         ({"sleep": "07:00"}, "after sunset and before sunrise"),
@@ -1108,8 +1117,8 @@ def test_schedule_action_stops_a_running_preview_first(transport):
     asyncio.run(run())
 
 
-def _save_whole(device, *, is_admin=True, **msg):
-    """Send the card's save command for a whole schedule and return the connection mock."""
+def _card(device, *, command=2, is_admin=True, library=None, **msg):
+    """Send one of the card's write commands (2 save_schedule, 3 store_schedule); return the connection mock."""
     from custom_components.fluvalble.schedule_editor import async_setup_editor
 
     hass = _FakeHass(device)
@@ -1122,7 +1131,10 @@ def _save_whole(device, *, is_admin=True, **msg):
 
     async def run():
         await async_setup_editor(hass)
-        await register.call_args_list[2].args[1](hass, connection, {"id": 7, "entry_id": "entry_1", **msg})
+        if library is not None:  # one file for all lights, kept between calls
+            library.setdefault("schedule_library", hass.data[DOMAIN]["schedule_library"])
+            hass.data[DOMAIN].update(library)
+        await register.call_args_list[command].args[1](hass, connection, {"id": 7, "entry_id": "entry_1", **msg})
 
     with (
         patch.dict(sys.modules, {"homeassistant.components.frontend": SimpleNamespace(add_extra_js_url=MagicMock())}),
@@ -1143,25 +1155,25 @@ def test_card_saves_whole_schedules_against_what_it_read(transport):
     old = payload["colour_editor"]["auto"]
     new = {**old, "sleep": {"hour": 23, "minute": 15}, "day_levels": [70] * device.client.count}
 
-    connection = _save_whole(device, schedule="auto", value=new, baseline=old)
+    connection = _card(device, schedule="auto", value=new, baseline=old)
     connection.send_result.assert_called_once_with(7, {"schedule": new})
     count = len(device.client.sent)
 
-    connection = _save_whole(device, schedule="auto", value=old, baseline=old)
+    connection = _card(device, schedule="auto", value=old, baseline=old)
     connection.send_error.assert_called_once_with(7, "save_failed", "Schedule changed. Reload it before saving")
-    connection = _save_whole(device, schedule="auto", value=[], baseline=new)
+    connection = _card(device, schedule="auto", value=[], baseline=new)
     assert connection.send_error.call_args.args[1] == "save_failed"
     with pytest.raises(Unauthorized):
-        _save_whole(device, is_admin=False, schedule="auto", value=old, baseline=new)
+        _card(device, is_admin=False, schedule="auto", value=old, baseline=new)
     assert len(device.client.sent) == count
 
     window = {**_THUNDER, "weekdays": ["monday"], "enabled": True}
-    connection = _save_whole(device, schedule="effects", value=[window], baseline=payload["fixture"]["effects"])
+    connection = _card(device, schedule="effects", value=[window], baseline=payload["fixture"]["effects"])
     connection.send_result.assert_called_once_with(7, {"schedule": [window]})
 
 
 def test_readback_tells_the_card_what_the_light_can_store():
-    keys = ("effect_windows", "professional_points", "night_shutoff", "preview_running")
+    keys = ("effect_windows", "professional_points", "night_shutoff")
 
     async def run(transport):
         device = _storing_device(transport)
@@ -1169,13 +1181,131 @@ def test_readback_tells_the_card_what_the_light_can_store():
         readback = _native_schedule_readback(device)
         return [readback[key] for key in keys]
 
-    assert asyncio.run(run("classic5")) == [0, [4, 10], True, False]
-    assert asyncio.run(run("mqtt")) == [7, [4, 12], True, False]
-    assert asyncio.run(run("spp")) == [1, [4, 12], True, False]
+    assert asyncio.run(run("classic5")) == [0, [4, 10], True]
+    assert asyncio.run(run("mqtt")) == [7, [4, 12], True]
+    assert asyncio.run(run("spp")) == [1, [4, 12], True]
     empty = _native_schedule_readback(None)
-    assert [empty[key] for key in keys] == [0, None, False, False]
+    assert [empty[key] for key in keys] == [0, None, False]
 
 
 def test_effect_window_without_weekdays_stays_readable():
     windows = protocol.decode_wifi_effect_schedule({123: bytes((0x80, 20, 0, 20, 30, 3)).ljust(42, b"\0")})
     assert _normalize_effect_schedule(windows)[0]["weekdays"] == []
+
+
+def _app_points(*rows):
+    minutes = (480, 540, 720, 740, 820, 840, 1020, 1080, 1170, 1200)
+    return [
+        {"minute": minute, **{f"channel_{index}": level for index, level in enumerate(row, 1)}}
+        for minute, row in zip(minutes, rows, strict=True)
+    ]
+
+
+def test_factory_schedules_match_the_app():
+    """Numbers copied from FluvalConnect AutoFragment 1536-1656 and ProFragment 1462-1626."""
+    reef, plant, aquasky = (factory_schedules(name) for name in ("reef_legacy", "plant_current", "aquasky_current"))
+    assert [list(family["auto"]) for family in (reef, plant, aquasky)] == [
+        ["Sunny Reef", "Coral Boost", "Deep Sea Glow"],
+        ["Intense Sun", "Warm Glow", "Cool Shade"],
+        ["Planted Tank", "Deep Lake", "Blackwater"],
+    ]
+    assert plant["auto"]["Warm Glow"] == {
+        "sunrise": {"hour": 8, "minute": 0, "ramp": 60},
+        "sunset": {"hour": 18, "minute": 0, "ramp": 60},
+        "sleep": {"hour": 20, "minute": 0},
+        "day_levels": [100, 0, 0, 42, 100],
+        "night_levels": [0, 5, 0, 0, 0],
+    }
+
+    def points(dark, high, half, full, night):
+        return _app_points(dark, high, high, half, half, full, full, night, night, dark)
+
+    dark, night = (0,) * 5, (0, 0, 5, 0, 0)
+    assert reef["professional"] == {
+        "Sunny Reef": points(dark, (80,) * 5, (50,) * 5, (100,) * 5, night),
+        "Coral Boost": points(dark, (80, 80, 80, 80, 5), (50, 50, 50, 50, 3), (100, 100, 100, 100, 6), night),
+        "Deep Sea Glow": points(dark, (0, 0, 80, 80, 0), (0, 0, 50, 50, 0), (0, 0, 100, 100, 0), night),
+    }
+    night = (0, 5, 0, 0, 0)
+    assert plant["professional"] == {
+        "Intense Sun": points(dark, (64, 0, 30, 80, 80), (40, 0, 19, 50, 50), (80, 0, 37, 100, 100), night),
+        "Warm Glow": points(dark, (80, 0, 0, 34, 80), (50, 0, 0, 21, 50), (100, 0, 0, 42, 100), night),
+        "Cool Shade": points(dark, (0, 80, 80, 51, 0), (0, 50, 50, 32, 0), (0, 100, 100, 63, 0), night),
+    }
+    dark, night = (0,) * 4, (0, 0, 5, 0)
+    assert aquasky["professional"] == {
+        "Planted Tank": points(dark, (80, 80, 57, 80), (50, 50, 36, 50), (100, 100, 71, 100), night),
+        "Deep Lake": points(dark, (0, 0, 80, 36), (0, 0, 50, 23), (0, 0, 100, 45), night),
+        "Blackwater": points(dark, (80, 0, 0, 4), (50, 0, 0, 3), (100, 0, 0, 5), night),
+    }
+    assert factory_schedules(None) == {"auto": {}, "professional": {}}
+
+
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_factory_schedules_can_be_stored_on_every_light(transport):
+    for kind, mode in (("auto", 1), ("professional", 2)):
+        device = _storing_device(transport, mode=mode)
+        asyncio.run(device.async_refresh_state(schedule="active"))
+        for value in factory_schedules(device.spectrum_profile())[kind].values():
+            payload = asyncio.run(_async_schedule_payload(_FakeHass(device), "entry_1"))
+            connection = _card(device, schedule=kind, value=value, baseline=payload["colour_editor"][kind])
+            connection.send_result.assert_called_once_with(7, {"schedule": value})
+
+
+def test_named_schedules_are_kept_per_product_without_using_the_light():
+    device = _storing_device("facebd")
+    asyncio.run(device.async_refresh_state(schedule="active"))
+    schedule = factory_schedules("aquasky_current")["auto"]["Deep Lake"]
+    kept = {}
+
+    def store(name, value, device=device, kind="auto", **options):
+        connection = _card(device, command=3, library=kept, schedule=kind, name=name, value=value, **options)
+        if connection.send_error.called:
+            return connection.send_error.call_args.args[2]
+        return connection.send_result.call_args.args[1]["library"]["saved"]
+
+    assert store(" Evening ", schedule) == {"auto": {"Evening": schedule}, "professional": {}}
+    assert "at most 60 characters" in store("  ", schedule)
+    assert "0 to 100" in store("Bad", {**schedule, "day_levels": [101, 0, 0, 0]})
+    assert "touch or overlap" in store("Bad", {**schedule, "sunset": {"hour": 9, "minute": 0, "ramp": 60}})
+    assert "4 to 12 timepoints" in store("Bad", [], kind="professional")
+    with pytest.raises(Unauthorized):
+        store("Evening", None, is_admin=False)
+
+    # Another light of the same product sees it; another product does not.
+    store_file, saved = kept["schedule_library"]
+    assert store_file.data == saved == {"532-4": {"auto": {"Evening": schedule}}}
+    hass = _FakeHass(_storing_device("mqtt"))
+    hass.data[DOMAIN].update(kept)
+    payload = asyncio.run(_async_schedule_payload(hass, "entry_1"))
+    assert payload["library"]["saved"]["auto"] == {"Evening": schedule}
+    other = _storing_device("classic5")
+    assert store("Reef", None, device=other) == {"auto": {}, "professional": {}}
+
+    assert store("Evening", None) == {"auto": {}, "professional": {}}
+    assert not device.client.sent
+
+
+def test_unreadable_library_is_not_overwritten():
+    device = _storing_device("facebd")
+    with patch("homeassistant.helpers.storage.Store.async_load", AsyncMock(side_effect=OSError)):
+        connection = _card(device, command=3, schedule="auto", name="Evening", value=None)
+    assert "could not be loaded" in connection.send_error.call_args.args[2]
+
+
+def test_unchanged_invalid_times_do_not_block_a_colour_change():
+    """A light may already hold times FluvalConnect would refuse."""
+
+    async def run():
+        device = _storing_device("facebd")
+        device.client.state[115] = [390, 420]
+        await device.async_refresh_state(schedule="active")
+        stored = editor_schedule(device.values["native_auto_schedule"])
+        lamp = device.client
+        with patch("custom_components.fluvalble.schedule_editor.asyncio.sleep", AsyncMock()):
+            await async_save_schedule(device, "auto", {**stored, "day_levels": [1, 2, 3, 4]})
+            assert lamp.sent == [protocol.cbor_map({117: bytes((1, 2, 3, 4))})]
+            with pytest.raises(ValueError, match="touch or overlap"):
+                await async_save_schedule(device, "auto", {**stored, "sleep": {"hour": 23, "minute": 0}})
+
+    asyncio.run(run())

@@ -273,7 +273,7 @@ AUTO_SCHEDULE_SERVICE_SCHEMA = vol.Schema(
             vol.Required("sunrise_ramp"): int,
             vol.Required("sunset"): str,
             vol.Required("sunset_ramp"): int,
-            vol.Optional("sleep"): str,
+            vol.Optional("sleep"): vol.Any(str, None),
             vol.Required("day"): _CHANNEL_LEVELS,
             vol.Required("night"): _CHANNEL_LEVELS,
         },
@@ -1017,7 +1017,6 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
             "effect_windows": 0,
             "professional_points": None,
             "night_shutoff": False,
-            "preview_running": False,
             "spectrum_profile": None,
             "protocol": None,
             "read_at": None,
@@ -1039,7 +1038,6 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
         "effect_windows": device.effect_window_limit(),
         "professional_points": [OLD_MIN_PRO_POINTS, professional_point_limit(protocol_name)],
         "night_shutoff": has_shutoff(device.values.get("native_auto_schedule"), protocol_name),
-        "preview_running": device.preview_running,
         "spectrum_profile": device.spectrum_profile(),
         "protocol": protocol_name,
         "read_at": device.diagnostics.get("native_schedule_readback_at"),
@@ -1047,7 +1045,9 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
 
 
 async def _async_schedule_payload(hass: HomeAssistant, entry_id: str, *, refresh: bool = False) -> dict[str, Any]:
-    """Return fixture-owned schedule readback without local draft storage."""
+    """Return fixture-owned schedule readback and the schedules that can be loaded as a draft."""
+    from .schedule_library import schedule_library
+
     device = _runtime_device(hass.data.get(DOMAIN, {}).get(entry_id))
     refresh_ok = None
     if refresh:
@@ -1062,7 +1062,9 @@ async def _async_schedule_payload(hass: HomeAssistant, entry_id: str, *, refresh
         "colour_editor": {
             "auto": editor_schedule(device.values.get("native_auto_schedule")) if device else None,
             "professional": editor_schedule(device.values.get("native_pro_schedule")) if device else None,
+            "effects": _normalize_effect_schedule(device.values.get("native_effect_schedule")) if device else None,
         },
+        "library": schedule_library(hass.data.get(DOMAIN, {}), device),
         "refresh_ok": refresh_ok,
     }
 

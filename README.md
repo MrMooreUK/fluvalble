@@ -288,25 +288,34 @@ control and press Reload to read its schedule; the card never switches modes
 just to populate a tab.
 
 Automatic groups channel levels into Day and Night sections, with sunrise and
-sunset start/end times and the night shutoff time when already enabled.
+sunset start/end times and a switch for the night shutoff.
 Professional shows the saved timepoints as selectable buttons, with a time
-input for the selected point. Times follow the fixture's local clock.
+input for the selected point and buttons to add or delete one. Lights with timed
+effects have a third tab for their times, effect, weekdays and on/off switch.
+Times follow the fixture's local clock.
 Changes stay in the card
-until **Save changes** is pressed; moving between timepoints keeps unsaved
-edits. Reloading or changing schedule tabs asks before discarding edits. Saving
-writes explicitly and checks fresh readback of times and channel levels.
+until **Save changes** is pressed; moving between timepoints or tabs keeps
+unsaved edits. Reloading asks before discarding edits. Saving
+writes explicitly and checks fresh readback of the whole schedule.
 Sunrise/sunset windows must not overlap and can last at most four hours.
-Professional timepoints must remain in chronological order without duplicates,
-including schedules that cross midnight. Point counts and weather settings
-stay unchanged. If the fixture schedule changed after loading, reload it before
-saving. To add or remove timepoints, use the actions below or Fluval Connect.
+Two Professional timepoints cannot share a time. If the fixture schedule changed
+after loading, reload it before saving.
 
-Saving requires a Home Assistant administrator. The card does not preview
-output or write drafts automatically.
+**Load a schedule** fills the tab with one of FluvalConnect's three presets for
+the light's family, or with a schedule you kept with **Save as…**. Those are
+stored in Home Assistant, not on the light, and are offered for every light of
+the same product. The light changes only when you press **Save changes**.
+**Preview on light** runs through the schedule stored on the light, not through
+unsaved edits; see [Preview](#preview-experimental).
+
+Saving requires a Home Assistant administrator. Drafts are never written
+automatically. Adding or deleting timepoints, switching the night shutoff on or
+off, presets and timed effects follow the app's code and have not been tried on
+a real light.
 
 ### Write whole schedules (experimental)
 
-Three actions replace a schedule stored on the light, as the FluvalConnect app
+Three actions also replace a schedule stored on the light, as the FluvalConnect app
 does:
 
 | Action | Replaces | Mode to select first |

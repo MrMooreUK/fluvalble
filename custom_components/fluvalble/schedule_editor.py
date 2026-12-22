@@ -20,6 +20,7 @@ from .core.schedule_colours import (
     whole_schedule,
 )
 from .core.products import product_from_id
+from .schedule_library import async_load_library, async_store_schedule
 
 # Per schedule: device value, modes it can be written in, and how to say so.
 _SCHEDULES = {
@@ -82,6 +83,10 @@ async def _write_schedule_packet(device, packet, transport):
     return True
 
 
+def _transport(device):
+    return "facebd" if device._uses_wifi_protocol() else "spp" if device._uses_spp_protocol() else "classic"
+
+
 async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, check=lambda: None):
     """Read, build, send and read back one schedule; return what the light confirmed.
 
@@ -100,7 +105,7 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
             raise ValueError(f"Select {mode_name} mode on the light first")
         if baseline is not _ANY_BASELINE and normalize(device.values.get(key)) != baseline:
             raise ValueError("Schedule changed. Reload it before saving")
-        transport = "facebd" if device._uses_wifi_protocol() else "spp" if device._uses_spp_protocol() else "classic"
+        transport = _transport(device)
         expected, packet = build(device.values.get(key), transport, len(device.numbers()))
         check()
         if packet and not await _write_schedule_packet(device, packet, transport):
@@ -148,6 +153,7 @@ async def async_setup_editor(hass):
     else:
         hass.http.register_static_path(url, path, cache_headers=False)
     frontend.add_extra_js_url(hass, url)
+    await async_load_library(hass, hass.data[DOMAIN])
 
     @websocket_api.websocket_command({vol.Required("type"): "fluvalble/colour_editor_devices"})
     @websocket_api.async_response
@@ -174,7 +180,7 @@ async def async_setup_editor(hass):
                 raise ValueError("Fixture unavailable")
 
         try:
-            confirmed = await save(device, {"baseline": msg["baseline"], "check": check})
+            confirmed = await save(device, {"baseline": msg.get("baseline"), "check": check})
             connection.send_result(msg["id"], result(confirmed))
         except (ValueError, KeyError, TypeError) as err:
             connection.send_error(msg["id"], "save_failed", str(err))
@@ -241,7 +247,33 @@ async def async_setup_editor(hass):
             lambda device, options: async_save_schedule(device, msg["schedule"], msg["value"], **options),
         )
 
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "fluvalble/store_schedule",
+            vol.Required("entry_id"): str,
+            vol.Required("schedule"): vol.In(["auto", "professional"]),
+            vol.Required("name"): str,
+            vol.Required("value"): vol.Any(dict, list, None),
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def store(hass, connection, msg):
+        """Keep a schedule in Home Assistant under a name; None deletes it. The light is not used."""
+
+        async def save(device, _options):
+            kind, value = msg["schedule"], msg["value"]
+            if value is not None:
+                stored = device.values.get(_SCHEDULES[kind][0])
+                value, _ = whole_schedule(
+                    kind, value, stored, transport=_transport(device), channel_count=len(device.numbers())
+                )
+            return await async_store_schedule(hass.data[DOMAIN], device, kind, msg["name"], value)
+
+        await write(hass, connection, msg, save, lambda library: {"library": library})
+
     websocket_api.async_register_command(hass, devices)
     websocket_api.async_register_command(hass, save)
     websocket_api.async_register_command(hass, save_whole)
+    websocket_api.async_register_command(hass, store)
     hass.data[DOMAIN]["colour_editor_registered"] = True

@@ -62,6 +62,7 @@ def _stub_homeassistant():
     vol.Required = _identity
     vol.All = lambda *args, **kwargs: lambda value: value
     vol.Range = lambda *args, **kwargs: lambda value: value
+    vol.Any = lambda *args, **kwargs: lambda value: value
     vol.In = lambda *args, **kwargs: lambda value: value
 
     # ---- homeassistant.exceptions ----

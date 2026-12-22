@@ -1,7 +1,8 @@
 # Hardware schedules
 
 The light stores and runs its Auto, Professional and timed-effect schedules
-independently of Home Assistant. Program them with Fluval Connect, or with the
+independently of Home Assistant. Program them with Fluval Connect, with the
+[dashboard card](../README.md#edit-saved-schedule-times-and-colours), or with the
 experimental [Home Assistant actions](../README.md#write-whole-schedules-experimental).
 
 ## Program a schedule with Fluval Connect

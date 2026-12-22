@@ -27,7 +27,7 @@ def editor_schedule(schedule: Any) -> Any:
                 if name != "sleep":
                     ramp = result.pop(name + "_ramp", None)
                     if type(ramp) is not int or not 0 <= ramp <= 240:
-                        raise ValueError("Invalid fixture schedule ramp")
+                        raise ValueError("Sunrise and sunset ramps must be 0 to 240 minutes")
                     clock["ramp"] = ramp
                 result[name] = clock
     elif isinstance(result, list):
@@ -60,10 +60,13 @@ def whole_schedule(kind: str, value: Any, stored: Any, *, transport: str, channe
     if kind == "auto":
         if not isinstance(edited, dict) or set(edited) != set(_AUTO_FIELDS):
             raise ValueError("Provide sunrise, sunset, sleep, and day and night levels")
-        _check_auto_times(edited)
+        original = editor_schedule(stored) or {}
+        # Times the light already holds may break a limit; its colours stay editable.
+        if any(edited[name] != original.get(name) for name in ("sunrise", "sunset", "sleep")):
+            _check_auto_times(edited)
         _check_levels(edited["day_levels"], channel_count)
         _check_levels(edited["night_levels"], channel_count)
-        return edited, _auto_packet(edited, stored, transport=transport, whole=True)
+        return edited, _auto_packet(edited, stored, transport=transport)
     maximum = professional_point_limit(transport)
     if not isinstance(edited, list) or not protocol.OLD_MIN_PRO_POINTS <= len(edited) <= maximum:
         raise ValueError(f"A Professional schedule needs {protocol.OLD_MIN_PRO_POINTS} to {maximum} timepoints")
@@ -95,12 +98,14 @@ def effect_schedule(
             return [], b""
         edited = [{**stored[0], "enabled": False}]
     else:
-        edited = [_effect_window(window, effects) for window in value]
+        edited = [_effect_window(window) for window in value]
         days = [day for window in edited for day in window["weekdays"]]
         if len(set(days)) != len(days):
             raise ValueError("Each weekday can be used by one timed effect only")
     blob = bytearray()
     for window in edited:
+        if window["effect"] not in effects:
+            raise ValueError(f"This light has no effect named {window['effect']}")
         flags = sum(1 << EFFECT_WEEKDAYS.index(day) for day in window["weekdays"]) | window["enabled"] << 7
         start, end = _text_clock(window["start"]), _text_clock(window["end"])
         blob.extend((flags, start["hour"], start["minute"], end["hour"], end["minute"], effects[window["effect"]]))
@@ -112,15 +117,13 @@ def effect_schedule(
     return edited, protocol.old_packet(bytes((0x68, protocol.OLD_SCHEDULED_EFFECT)) + records)
 
 
-def _effect_window(window: Any, effects: dict[str, int]) -> dict[str, Any]:
+def _effect_window(window: Any) -> dict[str, Any]:
     if (
         not isinstance(window, dict)
         or set(window) != {"start", "end", "effect", "weekdays", "enabled"}
         or type(window["enabled"]) is not bool
     ):
         raise ValueError("Every timed effect needs start, end, effect, weekdays and enabled")
-    if window["effect"] not in effects:
-        raise ValueError(f"This light has no effect named {window['effect']}")
     days = window["weekdays"]
     if not isinstance(days, list) or not days or any(day not in EFFECT_WEEKDAYS for day in days):
         raise ValueError("Every timed effect needs at least one weekday, such as monday")
@@ -140,8 +143,8 @@ def has_shutoff(schedule: Any, transport: str | None) -> bool:
     )
 
 
-def _auto_packet(edited, stored, *, transport, whole=False):
-    """Encode a validated Auto schedule. Current lights get only what differs from stored, unless whole."""
+def _auto_packet(edited, stored, *, transport):
+    """Encode a validated Auto schedule. Current lights get only what differs from stored."""
     sunrise, sunset, sleep = edited["sunrise"], edited["sunset"], edited.get("sleep")
     start, end = _clock_minute(sunrise), _clock_minute(sunset)
     times = (start, (start + sunrise["ramp"]) % 1440, (end - sunset["ramp"]) % 1440, end)
@@ -164,13 +167,12 @@ def _auto_packet(edited, stored, *, transport, whole=False):
                 12: bytes(edited["night_levels"]),
             }
             encode = protocol.spp_command
-        if not whole:
-            original = editor_schedule(stored)
-            fields = {
-                key: value
-                for (key, value), name in zip(fields.items(), _AUTO_FIELDS, strict=True)
-                if edited.get(name) != original.get(name)
-            }
+        original = editor_schedule(stored) or {}
+        fields = {
+            key: value
+            for (key, value), name in zip(fields.items(), _AUTO_FIELDS, strict=True)
+            if name not in original or edited.get(name) != original[name]
+        }
         return encode(fields) if fields else b""
     payload = bytearray((0x68, 0x07))
     payload.extend((times[0] // 60, times[0] % 60, times[1] // 60, times[1] % 60))

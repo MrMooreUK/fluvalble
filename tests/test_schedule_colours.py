@@ -220,7 +220,7 @@ def test_editor_registers_static_asset_and_commands_once():
         asyncio.run(async_setup_editor(hass))
     hass.http.register_static_path.assert_called_once()
     frontend.add_extra_js_url.assert_called_once()
-    assert register.call_count == 3
+    assert register.call_count == 4
 
 
 @pytest.mark.parametrize("count", [4, 5])

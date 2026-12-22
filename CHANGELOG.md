@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Experimental actions that replace the light's whole Auto, Professional or
   timed-effect schedule: `fluvalble.set_native_auto_schedule`,
   `fluvalble.set_native_pro_schedule` and `fluvalble.set_native_effect_schedule`.
+- The schedule card can add and delete Professional timepoints, switch the night
+  shutoff on or off, edit timed effects, load FluvalConnect's preset schedules,
+  keep named schedules in Home Assistant and start or stop the preview. These
+  parts are experimental.
 - First-generation lights show their advertised firmware version in device
   information.
 - Per-fixture BLE connection modes: disconnect when idle (unchanged default),

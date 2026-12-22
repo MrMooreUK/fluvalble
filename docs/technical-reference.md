@@ -84,6 +84,11 @@ Writing whole schedules is experimental and comes from the app's code only.
 A timed-effect window is six bytes: flags (bit 0 Sunday to bit 6 Saturday, bit 7
 enabled), start hour and minute, end hour and minute, effect ID. Unused windows
 are zero. Every write needs a fresh read before it and a matching read after it.
+For Auto, FACEBD and FFF0/SPP get only the keys whose value changes.
+
+The card's presets are the app's factory schedules for the light's spectrum
+profile. Schedules kept with **Save as…** are in Home Assistant's storage file
+`fluvalble.schedules`, per product ID and channel count.
 
 Preview is experimental and comes from the app's code only. FACEBD gets CBOR
 `{119: 0}` and FFF0/SPP `{51: 0}` once, then `1439` to stop or `1440` at the
