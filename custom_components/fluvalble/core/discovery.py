@@ -76,6 +76,9 @@ def has_facebd_advertisement(advertisement: AdvertisementData | None) -> bool:
 
 def advertised_product_id(advertisement: AdvertisementData) -> int | None:
     """Decode the product ID, including an AquaSky 3.0 whose layout is not the usual one."""
+    # A feeder (01DC) can hold the bytes 02 14 elsewhere in its payload.
+    if any(bytes(value)[8:10] == b"\x01\xdc" for value in advertisement.manufacturer_data.values()):
+        return None
     product_id = product_id_from_manufacturer_data(advertisement.manufacturer_data)
     # The app reads 532 with no company check and no real advert is on record, so
     # accept its ID anywhere in the payload. FACEBD alone is not enough: the

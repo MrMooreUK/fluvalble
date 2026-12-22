@@ -9,6 +9,7 @@ from custom_components.fluvalble.core.discovery import (
     CONF_PRODUCT_ID,
     CONF_SERVICE_DATA,
     CONF_SERVICE_UUIDS,
+    advertised_product_id,
     detect_model,
     discovery_metadata,
     is_likely_fluval,
@@ -66,6 +67,16 @@ def test_facebd_service_uuid_alone_is_not_product_identity():
     adv = _advertisement(service_uuids=["facebd00-7261-6262-6974-696f74626c65"])
 
     assert not is_likely_fluval(None, adv)
+
+
+@pytest.mark.parametrize("tail", [b"\x02\x14", b"\xaa\x02\x14\x55"])
+def test_feeder_advert_holding_the_532_bytes_elsewhere_is_refused(tail):
+    adv = _advertisement(
+        service_uuids=["facebd00-7261-6262-6974-696f74626c65"],
+        manufacturer_data={0x1234: bytes(8) + b"\x01\xdc" + tail},
+    )
+
+    assert advertised_product_id(adv) is None
 
 
 def test_classic_service_uuid_alone_is_not_fluval():

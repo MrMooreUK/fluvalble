@@ -2594,6 +2594,22 @@ def test_classic_manufacturer_data_is_not_facebd_protocol_evidence():
     assert device.numbers() == AQUASKY_NUMBERS
 
 
+def test_unusual_532_advert_identifies_an_entry_without_a_stored_product_id():
+    advertisement = SimpleNamespace(
+        rssi=-60,
+        service_uuids=["facebd00-7261-6262-6974-696f74626c65"],
+        service_data={},
+        manufacturer_data={0x1234: b"\x00\x02\x14"},
+    )
+    device = Device("Light", advertisement=advertisement)
+    assert device.product_id == 532
+
+    device.product_id = None
+    device.client = SimpleNamespace(command_write_uuid=None, device=None)
+    device.update_ble(SimpleNamespace(address="AA:BB:CC:DD:EE:FF", name="Light", details={}), advertisement)
+    assert device.product_id == 532
+
+
 def test_classic_advertisement_fills_firmware_version():
     device = _make_device(name="AquaSky2.0_Test", model="AquaSky 2.0 Bluetooth LED")
     device.client = SimpleNamespace(command_write_uuid=None, device=None)
