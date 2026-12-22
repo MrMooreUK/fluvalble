@@ -1249,14 +1249,6 @@ class Device:
             )
             return False
 
-        old_restore = self._effect_restore_channels
-        if not self.values.get("effect"):
-            static_channels = self._channel_snapshot()
-            if not any(static_channels.values()):
-                static_channels = self.effect_off_mix or static_channels
-            if any(static_channels.values()):
-                self._effect_restore_channels = static_channels
-
         packets: list[tuple[str, bytes]] = []
         if self.values.get("mode") != "manual":
             packets.append(
@@ -1295,12 +1287,20 @@ class Device:
             )
         )
 
+        restore = None
         for kind, packet in packets:
+            # Snapshot after mode/power readbacks, which may carry a newer mix and drop the old one.
+            if kind == "effect" and not self.values.get("effect"):
+                static_channels = self._channel_snapshot()
+                if not any(static_channels.values()):
+                    static_channels = self.effect_off_mix or static_channels
+                if any(static_channels.values()):
+                    restore = static_channels
             revisions = dict(self._control_readback_revision)
             effect_revision = self._effect_readback_revision
             if not await self._async_send_packet(packet):
-                if not self.values.get("effect"):
-                    self._effect_restore_channels = old_restore
+                if restore and self.values.get("effect"):
+                    self._effect_restore_channels = restore
                 return False
             # Each command commits independently; later failure cannot undo it.
             if kind == "mode":
@@ -1318,10 +1318,13 @@ class Device:
                     self._set_diagnostic_error("power_unconfirmed", "Fixture readback did not confirm power On")
                     return False
 
-        if self._effect_readback_revision == effect_revision:
+        unreported = self._effect_readback_revision == effect_revision
+        if unreported:
             self.values["effect"] = effect
             self.effect_off_mix = None
-        elif self.values.get("effect") != effect:
+        if restore and self.values.get("effect"):
+            self._effect_restore_channels = restore
+        if not unreported and self.values.get("effect") != effect:
             self._set_diagnostic_error("effect_unconfirmed", "Fixture readback did not confirm the requested effect")
             return False
         self.clear_commanded_light()
@@ -1539,6 +1542,7 @@ class Device:
             and all(int(self.values.get(channel, -1)) == value for channel, value in targets.items())
         ):
             _LOGGER.debug("Skipping Fluval channel write because targets are unchanged: %s", targets)
+            self.effect_off_mix = None  # an explicit all-zero request must not be undone by the next On
             return True
 
         if expected_manual_identity is not None and self._manual_identity() != expected_manual_identity:
@@ -2868,6 +2872,9 @@ class Device:
                 self.values[f"channel_{index + 1}"] = max(0, min(100, round(raw / 10)))
             for index in range(len(channels), 5):
                 self.values[f"channel_{index + 1}"] = 0
+            # A lit mix without an effect is newer than any mix remembered for one.
+            if not decoded["effect_id"] and any(channels):
+                self._effect_restore_channels = self.effect_off_mix = None
         elif self.values["mode"] == "automatic":
             auto_schedule = protocol.decode_old_auto_schedule(body, channel_count=channel_count)
             self._record_native_schedule_readback(protocol_name="classic", auto=auto_schedule)

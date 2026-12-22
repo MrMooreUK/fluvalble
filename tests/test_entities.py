@@ -946,11 +946,67 @@ def _classic_after_effect_off():
     return device, entity, packets, run
 
 
-@pytest.mark.parametrize("path", ["light", "switch", "effect_again"])
+def _classic_manual_state(effect_id, levels, *, power=True):
+    """One decrypted 4-channel Manual readback."""
+    body = bytes([0, power, effect_id])
+    body += b"".join((level * 10).to_bytes(2, "little") for level in levels) + bytes(16)
+    packet = protocol.OLD_READ_PARAMS + body
+    checksum = 0
+    for byte in packet:
+        checksum ^= byte
+    return packet + bytes([checksum])
+
+
+def test_mix_set_in_the_app_replaces_the_one_remembered_for_an_effect():
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        assert await device.async_set_effect("Full moon")
+        assert device.decode_update_packet(_classic_manual_state(0, [90, 0, 0, 0]))
+        assert device.decode_update_packet(_classic_manual_state(2, [90, 0, 0, 0]))
+        await entity.async_turn_off()
+        packets.clear()
+        await entity.async_turn_on()
+        assert protocol.old_all_zone_packet([20, 40, 60, 80]) not in packets
+
+    asyncio.run(scenario())
+
+
+def test_effect_start_remembers_the_mix_its_own_power_readback_reports():
+    async def scenario():
+        device, _, _, _ = _classic_after_effect_off()
+
+        async def send(packet):
+            if packet == protocol.old_switch_packet(True):
+                device.decode_update_packet(_classic_manual_state(0, [90, 0, 0, 0]))
+            return True
+
+        device._async_send_packet = AsyncMock(side_effect=send)
+        device.values["led_on_off"] = False
+        assert await device.async_set_effect("Full moon")
+        assert device._effect_restore_channels == {"channel_1": 90, "channel_2": 0, "channel_3": 0, "channel_4": 0}
+
+    asyncio.run(scenario())
+
+
+def test_all_zero_request_after_effect_off_forgets_the_mix():
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 0))
+        packets.clear()
+        await entity.async_turn_on()
+        assert protocol.old_all_zone_packet([20, 40, 60, 80]) not in packets
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["light", "switch", "effect_again", "dark_readback"])
 def test_plain_on_after_effect_off_restores_the_users_mix(path):
     async def scenario():
         device, entity, packets, run = _classic_after_effect_off()
         await run()
+        if path == "dark_readback":
+            assert device.decode_update_packet(_classic_manual_state(0, [0, 0, 0, 0], power=False))
         if path == "effect_again":
             assert await device.async_set_effect("Lightning")
             await entity.async_turn_off()
