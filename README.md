@@ -29,7 +29,7 @@ Fluval BLE turns compatible Fluval aquarium lights into first-class Home Assista
 | **Native light control** | Use Home Assistant's standard light card for power, brightness, colour, and supported controller-native effects. Product-specific FluvalConnect data translates the colour picker to the fixture's physical channels. |
 | **Exact channel controls** | Adjust every physical emitter with the same 0–100% channel layout and product-specific labels used by FluvalConnect. These sliders remain the authoritative control for exact spectrum tuning. |
 | **Native effects** | Use the light card to select the weather and lighting effects supported by the detected fixture. Turning off an active classic weather effect clears its manual channels before powering off, so the effect is not retained for the next On; that On brings back the mix used before the effect. |
-| **Native fixture schedules** | Select and read back schedules saved on the fixture using Fluval Connect. The fixture runs them independently of Home Assistant. |
+| **Native fixture schedules** | Read back, edit and (experimental) replace the Auto, Professional and timed-effect schedules saved on the fixture. The fixture runs them independently of Home Assistant. |
 | **Scheduled on/off indication** | Classic lights show expected Auto/Pro on/off state from the fixture's read-back schedule and synchronized clock, marked as assumed state. No lighting commands are sent to update the display. |
 | **Daylight-saving control** | FACEBD fixtures expose their onboard daylight-saving setting as a configuration switch, including when the transport is identified after setup. |
 | **Mode** | Select **Manual**, **Automatic**, or **Professional** from a dropdown. Setting a colour automatically switches the fixture to Manual mode. |
@@ -299,10 +299,39 @@ Sunrise/sunset windows must not overlap and can last at most four hours.
 Professional timepoints must remain in chronological order without duplicates,
 including schedules that cross midnight. Point counts and weather settings
 stay unchanged. If the fixture schedule changed after loading, reload it before
-saving. Use Fluval Connect to create schedules or add/remove timepoints.
+saving. To add or remove timepoints, use the actions below or Fluval Connect.
 
 Saving requires a Home Assistant administrator. The card does not preview
 output or write drafts automatically.
+
+### Write whole schedules (experimental)
+
+Three actions replace a schedule stored on the light, as the FluvalConnect app
+does:
+
+| Action | Replaces | Mode to select first |
+|---|---|---|
+| `fluvalble.set_native_auto_schedule` | Sunrise, sunset, night shutoff, day and night levels | Automatic |
+| `fluvalble.set_native_pro_schedule` | All Professional timepoints: 4 to 12, or 4 to 10 on first-generation lights | Professional |
+| `fluvalble.set_native_effect_schedule` | All timed effects: up to seven, or one, depending on the light and its firmware | Automatic or Professional |
+
+```yaml
+action: fluvalble.set_native_effect_schedule
+data:
+  device_id: YOUR_DEVICE_ID
+  windows:
+    - start: "20:00"
+      end: "20:30"
+      effect: Sun and lightning
+      weekdays: [monday, wednesday]
+```
+
+Write times in quotes. The actions never change the light's mode; in the wrong
+mode they stop with a message. Each write is read back from the light, and the
+action fails if the light does not confirm it. When a user runs them, that user
+must be an administrator; automations may run them too. An empty list of timed
+effects removes them all; a light that stores only one keeps it, switched off.
+This follows the app's code and has not been tried on a real light.
 
 ### Preview (experimental)
 
@@ -314,16 +343,12 @@ First-generation lights get their levels from Home Assistant, so the Bluetooth
 link stays open until the preview ends. This follows the FluvalConnect app's
 code and has not been tried on a real light.
 
-Use **Fluval Connect** for full schedule setup directly on the light. Home Assistant
-provides light controls, channel sliders, supported effects, mode selection and
-schedule readback and editing of existing times and colours.
 Select Auto or Professional to run the corresponding saved hardware schedule.
 
 See [hardware schedules](docs/hardware-schedules.md) for the programming workflow.
 
 Under **Developer tools → Actions**, the integration provides exact channel
-control, manual preset recall/save and schedule preview. Schedule programming
-and timed-weather editing belong in Fluval Connect.
+control, manual preset recall/save, schedule writing and schedule preview.
 
 The `fluvalble.set_channels` action uses neutral `channel_1` through
 `channel_5` field names because the physical emitter assigned to each position

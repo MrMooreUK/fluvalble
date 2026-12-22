@@ -220,7 +220,7 @@ def test_editor_registers_static_asset_and_commands_once():
         asyncio.run(async_setup_editor(hass))
     hass.http.register_static_path.assert_called_once()
     frontend.add_extra_js_url.assert_called_once()
-    assert register.call_count == 2
+    assert register.call_count == 3
 
 
 @pytest.mark.parametrize("count", [4, 5])
@@ -526,7 +526,9 @@ def test_editor_save_rejects_mode_mismatch_without_writing(schedule, mode):
     device._async_send_packet.assert_not_awaited()
     connection.send_result.assert_not_called()
     connection.send_error.assert_called_once_with(
-        7, "save_failed", "Select the matching schedule mode on the light before editing"
+        7,
+        "save_failed",
+        f"Select {'Automatic' if schedule == 'auto' else 'Professional'} mode on the light first",
     )
 
 

@@ -1,9 +1,14 @@
-"""Edit existing hardware schedule colours and optional timing fields."""
+"""Edit and encode the schedules a light stores."""
 
 from copy import deepcopy
 from typing import Any
 
 from . import protocol
+
+
+_AUTO_FIELDS = ("sunrise", "sunset", "sleep", "day_levels", "night_levels")
+# Wire order of the timed-effect flags: bit 0 is Sunday.
+EFFECT_WEEKDAYS = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
 
 
 def editor_schedule(schedule: Any) -> Any:
@@ -18,10 +23,7 @@ def editor_schedule(schedule: Any) -> Any:
         for name in ("sunrise", "sunset", "sleep"):
             value = result.get(name)
             if isinstance(value, str):
-                if len(value) != 5 or value[2] != ":" or not (value[:2] + value[3:]).isdigit():
-                    raise ValueError("Invalid fixture schedule time")
-                clock = {"hour": int(value[:2]), "minute": int(value[3:])}
-                _clock_minute(clock)
+                clock = _text_clock(value)
                 if name != "sleep":
                     ramp = result.pop(name + "_ramp", None)
                     if type(ramp) is not int or not 0 <= ramp <= 240:
@@ -33,10 +35,7 @@ def editor_schedule(schedule: Any) -> Any:
             if not isinstance(point, dict):
                 raise ValueError("Invalid fixture timepoint")
             if "time" in point:
-                time = point.pop("time")
-                if not isinstance(time, str) or len(time) != 5 or time[2] != ":" or not (time[:2] + time[3:]).isdigit():
-                    raise ValueError("Invalid fixture timepoint time")
-                point["minute"] = _clock_minute({"hour": int(time[:2]), "minute": int(time[3:])})
+                point["minute"] = _clock_minute(_text_clock(point.pop("time")))
             if "levels" in point:
                 levels = point.pop("levels")
                 if not isinstance(levels, list) or len(levels) not in (4, 5):
@@ -51,55 +50,139 @@ def colour_packet(
     """Build a native schedule change from complete fixture-owned readback."""
     edited = replace_schedule_colours(schedule, channel_count=channel_count, levels=levels, target=target, times=times)
     if isinstance(edited, dict):
-        sunrise, sunset = edited["sunrise"], edited["sunset"]
-        start = sunrise["hour"] * 60 + sunrise["minute"]
-        end = sunset["hour"] * 60 + sunset["minute"]
-        if transport in ("facebd", "spp"):
-            original = editor_schedule(schedule)
-            sleep = edited.get("sleep")
-            if transport == "facebd":
-                fields = {
-                    114: [start, (start + sunrise["ramp"]) % 1440],
-                    115: [(end - sunset["ramp"]) % 1440, end],
-                    116: 0xFFFF if sleep is None else sleep["hour"] * 60 + sleep["minute"],
-                    117: bytes(edited["day_levels"]),
-                    118: bytes(edited["night_levels"]),
-                }
-                encode = protocol.cbor_map
-            else:
-                fields = {
-                    8: bytes((sunrise["hour"], sunrise["minute"], sunrise["ramp"])),
-                    9: bytes((sunset["hour"], sunset["minute"], sunset["ramp"])),
-                    10: b"\xff\xff" if sleep is None else bytes((sleep["hour"], sleep["minute"])),
-                    11: bytes(edited["day_levels"]),
-                    12: bytes(edited["night_levels"]),
-                }
-                encode = protocol.spp_command
-            changes = {
+        return _auto_packet(edited, schedule, transport=transport)
+    return _professional_packet(edited, transport=transport, channel_count=channel_count)
+
+
+def whole_schedule(kind: str, value: Any, stored: Any, *, transport: str, channel_count: int) -> tuple[Any, bytes]:
+    """Validate a complete auto or professional schedule; return it with its packet."""
+    edited = editor_schedule(value)
+    if kind == "auto":
+        if not isinstance(edited, dict) or set(edited) != set(_AUTO_FIELDS):
+            raise ValueError("Provide sunrise, sunset, sleep, and day and night levels")
+        _check_auto_times(edited)
+        _check_levels(edited["day_levels"], channel_count)
+        _check_levels(edited["night_levels"], channel_count)
+        return edited, _auto_packet(edited, stored, transport=transport, whole=True)
+    maximum = professional_point_limit(transport)
+    if not isinstance(edited, list) or not protocol.OLD_MIN_PRO_POINTS <= len(edited) <= maximum:
+        raise ValueError(f"A Professional schedule needs {protocol.OLD_MIN_PRO_POINTS} to {maximum} timepoints")
+    channels = [f"channel_{index}" for index in range(1, channel_count + 1)]
+    for point in edited:
+        if set(point) != {"minute", *channels}:
+            raise ValueError("Every timepoint needs a time and a level for each of the light's channels")
+        if type(point["minute"]) is not int or not 0 <= point["minute"] < 1440:
+            raise ValueError("Timepoints must be minutes from 00:00 to 23:59")
+        _check_levels([point[channel] for channel in channels], channel_count)
+    _sort_professional_points(edited)
+    return edited, _professional_packet(edited, transport=transport, channel_count=channel_count)
+
+
+def effect_schedule(
+    value: Any, stored: list[dict[str, Any]], *, transport: str, limit: int, effects: dict[str, int]
+) -> tuple[list[dict[str, Any]], bytes]:
+    """Validate all timed effects; return them with their packet.
+
+    limit is how many windows the light stores; effects maps the names it knows to wire IDs.
+    """
+    if not limit or not effects:
+        raise ValueError("This light has no timed effects")
+    if not isinstance(value, list) or len(value) > limit:
+        raise ValueError(f"This light stores at most {limit} timed effect(s)")
+    if not value and limit == 1:
+        # A single window cannot be deleted, only switched off.
+        if not stored:
+            return [], b""
+        edited = [{**stored[0], "enabled": False}]
+    else:
+        edited = [_effect_window(window, effects) for window in value]
+        days = [day for window in edited for day in window["weekdays"]]
+        if len(set(days)) != len(days):
+            raise ValueError("Each weekday can be used by one timed effect only")
+    blob = bytearray()
+    for window in edited:
+        flags = sum(1 << EFFECT_WEEKDAYS.index(day) for day in window["weekdays"]) | window["enabled"] << 7
+        start, end = _text_clock(window["start"]), _text_clock(window["end"])
+        blob.extend((flags, start["hour"], start["minute"], end["hour"], end["minute"], effects[window["effect"]]))
+    records = bytes(blob).ljust(limit * 6, b"\0")
+    if transport == "facebd":
+        return edited, protocol.cbor_map({protocol.WIFI_SCHEDULED_EFFECT_KEY: records})
+    if transport == "spp":
+        return edited, protocol.spp_command({protocol.SPP_EFFECT_SCHEDULE_KEY: records})
+    return edited, protocol.old_packet(bytes((0x68, protocol.OLD_SCHEDULED_EFFECT)) + records)
+
+
+def _effect_window(window: Any, effects: dict[str, int]) -> dict[str, Any]:
+    if (
+        not isinstance(window, dict)
+        or set(window) != {"start", "end", "effect", "weekdays", "enabled"}
+        or type(window["enabled"]) is not bool
+    ):
+        raise ValueError("Every timed effect needs start, end, effect, weekdays and enabled")
+    if window["effect"] not in effects:
+        raise ValueError(f"This light has no effect named {window['effect']}")
+    days = window["weekdays"]
+    if not isinstance(days, list) or not days or any(day not in EFFECT_WEEKDAYS for day in days):
+        raise ValueError("Every timed effect needs at least one weekday, such as monday")
+    if not _clock_minute(_text_clock(window["start"])) and not _clock_minute(_text_clock(window["end"])):
+        raise ValueError("A timed effect cannot both start and end at 00:00")
+    return {**window, "weekdays": [day for day in EFFECT_WEEKDAYS if day in days]}
+
+
+def professional_point_limit(transport: str | None) -> int:
+    return protocol.OLD_MAX_PRO_POINTS if transport == "classic" else protocol.WIFI_MAX_PRO_POINTS
+
+
+def has_shutoff(schedule: Any, transport: str | None) -> bool:
+    """Some classic lights report no night-shutoff block; they cannot store one."""
+    return transport != "classic" or (
+        isinstance(schedule, dict) and (schedule.get("sleep") is not None or "sleep_off" in schedule)
+    )
+
+
+def _auto_packet(edited, stored, *, transport, whole=False):
+    """Encode a validated Auto schedule. Current lights get only what differs from stored, unless whole."""
+    sunrise, sunset, sleep = edited["sunrise"], edited["sunset"], edited.get("sleep")
+    start, end = _clock_minute(sunrise), _clock_minute(sunset)
+    times = (start, (start + sunrise["ramp"]) % 1440, (end - sunset["ramp"]) % 1440, end)
+    if transport in ("facebd", "spp"):
+        if transport == "facebd":
+            fields = {
+                114: list(times[:2]),
+                115: list(times[2:]),
+                116: 0xFFFF if sleep is None else _clock_minute(sleep),
+                117: bytes(edited["day_levels"]),
+                118: bytes(edited["night_levels"]),
+            }
+            encode = protocol.cbor_map
+        else:
+            fields = {
+                8: bytes((sunrise["hour"], sunrise["minute"], sunrise["ramp"])),
+                9: bytes((sunset["hour"], sunset["minute"], sunset["ramp"])),
+                10: b"\xff\xff" if sleep is None else bytes((sleep["hour"], sleep["minute"])),
+                11: bytes(edited["day_levels"]),
+                12: bytes(edited["night_levels"]),
+            }
+            encode = protocol.spp_command
+        if not whole:
+            original = editor_schedule(stored)
+            fields = {
                 key: value
-                for (key, value), name in zip(
-                    fields.items(), ("sunrise", "sunset", "sleep", "day_levels", "night_levels"), strict=True
-                )
+                for (key, value), name in zip(fields.items(), _AUTO_FIELDS, strict=True)
                 if edited.get(name) != original.get(name)
             }
-            return encode(changes) if changes else b""
-        sunrise, sunset = edited["sunrise"], edited["sunset"]
-        start = sunrise["hour"] * 60 + sunrise["minute"]
-        end = sunset["hour"] * 60 + sunset["minute"]
-        times = (start, (start + sunrise["ramp"]) % 1440, (end - sunset["ramp"]) % 1440, end)
-        payload = bytearray((0x68, 0x07))
-        payload.extend((times[0] // 60, times[0] % 60, times[1] // 60, times[1] % 60))
-        payload.extend(edited["day_levels"])
-        payload.extend((times[2] // 60, times[2] % 60, times[3] // 60, times[3] % 60))
-        payload.extend(edited["night_levels"])
-        sleep = edited.get("sleep")
-        if sleep is not None:
-            payload.extend((1, sleep["hour"], sleep["minute"]))
-        elif schedule.get("sleep") is not None or "sleep_off" in schedule:
-            stored = schedule.get("sleep") or schedule["sleep_off"] or {"hour": 22, "minute": 0}
-            payload.extend((0, stored["hour"], stored["minute"]))
-        return protocol.old_packet(bytes(payload))
-    return _professional_packet(edited, transport=transport, channel_count=channel_count)
+        return encode(fields) if fields else b""
+    payload = bytearray((0x68, 0x07))
+    payload.extend((times[0] // 60, times[0] % 60, times[1] // 60, times[1] % 60))
+    payload.extend(edited["day_levels"])
+    payload.extend((times[2] // 60, times[2] % 60, times[3] // 60, times[3] % 60))
+    payload.extend(edited["night_levels"])
+    if has_shutoff(stored, transport):
+        clock = sleep or stored.get("sleep") or stored["sleep_off"] or {"hour": 22, "minute": 0}
+        payload.extend((sleep is not None, clock["hour"], clock["minute"]))
+    elif sleep is not None:
+        raise ValueError("This light has no night shutoff")
+    return protocol.old_packet(bytes(payload))
 
 
 def _professional_packet(edited, *, transport, channel_count):
@@ -171,10 +254,7 @@ def replace_schedule_colours(
     Auto targets are day/night; Professional targets are existing point indexes.
     Optional times edit existing hardware fields without inserting timepoints.
     """
-    if channel_count not in (4, 5) or len(levels) != channel_count:
-        raise ValueError("Levels must match the fixture's physical channels")
-    if any(type(level) is not int or not 0 <= level <= 100 for level in levels):
-        raise ValueError("Channel levels must be integers from 0 to 100")
+    _check_levels(levels, channel_count)
     result = editor_schedule(schedule)
     if isinstance(result, dict):
         if target not in ("day", "night"):
@@ -186,24 +266,9 @@ def replace_schedule_colours(
         if times is not None:
             if not isinstance(times, dict) or set(times) != {"sunrise", "sunset", "sleep"}:
                 raise ValueError("Provide sunrise, sunset and sleep timing")
-            for name in ("sunrise", "sunset"):
-                window = times[name]
-                if not isinstance(window, dict) or set(window) != {"hour", "minute", "ramp"}:
-                    raise ValueError("Provide a complete sunrise/sunset window")
-                _clock_minute(window)
-                if type(window["ramp"]) is not int or not 0 <= window["ramp"] <= 240:
-                    raise ValueError("Sunrise and sunset ramps must be 0 to 240 minutes")
-            start = _clock_minute(times["sunrise"])
-            end = _clock_minute(times["sunset"])
-            daylight = (end - start) % 1440
-            if daylight == 0 or daylight < times["sunrise"]["ramp"] + times["sunset"]["ramp"]:
-                raise ValueError("Sunrise and sunset must not overlap")
-            if times["sleep"] is not None:
-                if result.get("sleep") is None:
-                    raise ValueError("Enable night shutoff in Fluval Connect before editing its time")
-                sleep = _clock_minute(times["sleep"])
-                if not 0 < (sleep - end) % 1440 < (start - end) % 1440:
-                    raise ValueError("Sleep must be after sunset and before sunrise")
+            # Times the light already holds may break a limit; its colours stay editable.
+            if any(times[name] != result.get(name) for name in times):
+                _check_auto_times(times)
             result.update(deepcopy(times))
     elif isinstance(result, list):
         if type(target) is not int or not 0 <= target < len(result):
@@ -224,6 +289,38 @@ def replace_schedule_colours(
     else:
         raise ValueError("Fixture schedule readback is required")
     return result
+
+
+def _check_levels(levels: Any, channel_count: int) -> None:
+    if channel_count not in (4, 5) or not isinstance(levels, list) or len(levels) != channel_count:
+        raise ValueError("Levels must match the fixture's physical channels")
+    if any(type(level) is not int or not 0 <= level <= 100 for level in levels):
+        raise ValueError("Channel levels must be integers from 0 to 100")
+
+
+def _check_auto_times(times: dict[str, Any]) -> None:
+    """FluvalConnect's limits for sunrise, sunset and night shutoff (sleep)."""
+    for name in ("sunrise", "sunset"):
+        window = times[name]
+        if not isinstance(window, dict) or set(window) != {"hour", "minute", "ramp"}:
+            raise ValueError("Provide a complete sunrise/sunset window")
+        _clock_minute(window)
+        if type(window["ramp"]) is not int or not 0 <= window["ramp"] <= 240:
+            raise ValueError("Sunrise and sunset ramps must be 0 to 240 minutes")
+    start = _clock_minute(times["sunrise"])
+    end = _clock_minute(times["sunset"])
+    if (end - start) % 1440 <= times["sunrise"]["ramp"] + times["sunset"]["ramp"]:
+        raise ValueError("Sunrise and sunset must not touch or overlap")
+    if times["sleep"] is not None and not 0 < (_clock_minute(times["sleep"]) - end) % 1440 < (start - end) % 1440:
+        raise ValueError("Sleep must be after sunset and before sunrise")
+
+
+def _text_clock(value: Any) -> dict[str, int]:
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":" or not (value[:2] + value[3:]).isdigit():
+        raise ValueError('Times must look like "08:00", in quotes')
+    clock = {"hour": int(value[:2]), "minute": int(value[3:])}
+    _clock_minute(clock)
+    return clock
 
 
 def _clock_minute(value: Any) -> int:

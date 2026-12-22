@@ -182,7 +182,7 @@ class Device:
         )
         self.lamp_profile = config_data.get(CONF_LAMP_PROFILE, DEFAULT_LAMP_PROFILE)
         self._channel_count_hint: int | None = None
-        self._schedule_revisions = {"native_auto_schedule": 0, "native_pro_schedule": 0}
+        self._schedule_revisions = {"native_auto_schedule": 0, "native_pro_schedule": 0, "native_effect_schedule": 0}
         self.address = (config_data.get("mac") or (device.address if device else "")).upper()
         self.client: "Client | MqttClient | None" = None
         self._ping_interval = ping_interval
@@ -871,6 +871,7 @@ class Device:
             }
             for window in windows
         ]
+        self._schedule_revisions["native_effect_schedule"] += 1
         self.values["native_effect_schedule"] = normalized
         self.diagnostics["native_effect_schedule"] = normalized
         if protocol_name == "spp" and self.uses_plant_spectrum():
@@ -1161,6 +1162,12 @@ class Device:
         if self.supports_plant_pro_effects():
             return four_effect_list()
         return classic_effect_list() if self.supports_classic_effects() or self.supports_facebd_effects() else []
+
+    def effect_window_limit(self) -> int:
+        """Return how many timed effects this light stores (FluvalConnect AutoFragment 377-389)."""
+        if not self.effect_list():
+            return 0
+        return 7 if self._uses_wifi_protocol() and int(self.firmware_version or 0) > 6 else 1
 
     def supports_facebd_effects(self) -> bool:
         """Return whether BLE evidence identifies an effect-capable FACEBD controller."""
@@ -2530,7 +2537,9 @@ class Device:
 
                 def schedule_read(state: dict[int, object]) -> bool:
                     target: str | None = schedule
-                    if target == "active":
+                    # A classic light reports only its active mode, together with the timed effect.
+                    active = schedule == "active" or not client.raw_facebd
+                    if active:
                         if self._control_readback_revision["mode"] <= revisions["mode"]:
                             return False
                         target = {
@@ -2538,7 +2547,7 @@ class Device:
                             "professional": "native_pro_schedule",
                         }.get(str(self.values.get("mode")))
                     if target is None:
-                        return schedule == "active" and self.values.get("mode") == "manual"
+                        return active and self.values.get("mode") == "manual"
                     if self._schedule_revisions.get(target, 0) > schedule_revisions.get(target, 0):
                         return True
                     if not client.raw_facebd:

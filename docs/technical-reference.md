@@ -56,11 +56,11 @@ complete D2 CBOR value before updating fixture state or confirming a command.
 The transport is therefore named `spp` in protocol-neutral diagnostics; the
 former `plant_pro_spp` flag remains as a compatibility alias.
 
-## Native schedule readback
+## Native schedules
 
 Classic/OLD controllers accept 4–10 Professional schedule points. FACEBD and
 FFF0/SPP controllers accept 4–12 points. Readback uses the detected product's
-APK-defined channel order and width. Program these schedules in Fluval Connect.
+APK-defined channel order and width.
 
 Auto schedules preserve FluvalConnect's midnight wrapping for sunrise and
 sunset ramps. Four-channel product profiles read exactly four day
@@ -68,11 +68,22 @@ and night levels; five-channel profiles use five. Readback is accepted only
 when its packet shape, channel width, point limits, times, ramps, and levels
 fit the corresponding APK controller format.
 
-Timed-effect schedules support up to seven windows, with a weekday assigned to
-no more than one window. The product ID selects either the 11-effect catalogue
+FACEBD firmware 7 and later stores seven timed-effect windows; other lights
+store one. A weekday is assigned to no more than one window. The product ID selects either the 11-effect catalogue
 or the four-effect subset. Classic status readback exposes only one embedded
 effect slot, which is not presented as complete fixture-confirmed readback.
-The integration does not provide schedule-writing actions.
+
+Writing whole schedules is experimental and comes from the app's code only.
+
+| Schedule | Classic/OLD | FACEBD (CBOR keys) | FFF0/SPP (CBOR keys) |
+|---|---|---|---|
+| Auto | `68 07` | 114-118 | 8-12 |
+| Professional | `68 10` | 120-122 | 13 |
+| Timed effects | `68 11` | 123 | 15 |
+
+A timed-effect window is six bytes: flags (bit 0 Sunday to bit 6 Saturday, bit 7
+enabled), start hour and minute, end hour and minute, effect ID. Unused windows
+are zero. Every write needs a fresh read before it and a matching read after it.
 
 Preview is experimental and comes from the app's code only. FACEBD gets CBOR
 `{119: 0}` and FFF0/SPP `{51: 0}` once, then `1439` to stop or `1440` at the

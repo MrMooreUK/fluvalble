@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Assistant, with the same scenes and actions as first-generation lights.
 - Experimental preview of the light's own Auto or Professional schedule, with the
   actions `fluvalble.preview_native_schedule` and `fluvalble.stop_preview`.
+- Experimental actions that replace the light's whole Auto, Professional or
+  timed-effect schedule: `fluvalble.set_native_auto_schedule`,
+  `fluvalble.set_native_pro_schedule` and `fluvalble.set_native_effect_schedule`.
 - First-generation lights show their advertised firmware version in device
   information.
 - Per-fixture BLE connection modes: disconnect when idle (unchanged default),

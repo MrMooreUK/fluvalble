@@ -2,11 +2,13 @@
 
 import asyncio
 import inspect
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import voluptuous as vol
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from custom_components.fluvalble import (
     DOMAIN,
     FluvalRuntimeData,
@@ -21,6 +23,7 @@ from custom_components.fluvalble import (
 )
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
+from custom_components.fluvalble.core.schedule_colours import EFFECT_WEEKDAYS
 
 
 class _FakeHass:
@@ -314,7 +317,7 @@ async def _async_test_unloaded_light_is_a_translated_operational_error():
 def test_service_descriptions_use_device_picker_and_fixture_language():
     source = (Path(__file__).parents[1] / "custom_components" / "fluvalble" / "services.yaml").read_text()
 
-    assert source.count("integration: fluvalble") == 5
+    assert source.count("integration: fluvalble") == 8
     assert "entry_id:" not in source
     assert "MAC address" not in source
     assert "channel_1:" in source
@@ -475,7 +478,7 @@ def test_current_reef_spp_effect_readback_is_complete():
     assert readback["effect_readback_complete"] is True
 
 
-def test_only_everyday_control_services_are_registered():
+def test_only_the_documented_actions_are_registered():
     hass = _FakeHass(_make_device())
     _register_services(hass)
     assert {name for domain, name in hass.services.handlers if domain == DOMAIN} == {
@@ -484,6 +487,9 @@ def test_only_everyday_control_services_are_registered():
         "save_manual_preset",
         "preview_native_schedule",
         "stop_preview",
+        "set_native_auto_schedule",
+        "set_native_pro_schedule",
+        "set_native_effect_schedule",
     }
 
 
@@ -686,3 +692,441 @@ def test_preview_refuses_manual_mode_without_sending():
         assert not device.client.sent and not device.preview_running
 
     asyncio.run(run())
+
+
+class _StoringLamp(_PreviewLamp):
+    """Fake fixture that keeps what it is sent and reports it back in real protocol bytes."""
+
+    last_write_verified = False
+    last_write_targets = ()
+    profile = "fake"
+    last_expected_state = last_confirmed_state = last_verification_mismatches = {}
+
+    def __init__(self, device, transport, *, mode=1, firmware=10):
+        super().__init__(device)
+        self.count = len(device.numbers())
+        self.classic = transport.startswith("classic")
+        self.raw_facebd = not self.classic
+        self.spp_transport = transport == "spp"
+        self.command_write_uuid = "00001001-0000-1000-8000-00805f9b34fb" if self.classic else None
+        self.mode = mode
+        self.deaf = False
+        self.effect = bytes(6)
+        # A factory schedule: night shutoff off, all channels dark.
+        dark = bytes(self.count)
+        self.auto = bytes((6, 0, 6, 30)) + dark + bytes((20, 0, 20, 30)) + dark + bytes((0, 22, 0))
+        self.pro = bytes((4,)) + b"".join(bytes((hour, 0)) + dark for hour in (6, 10, 18, 22))
+        self.state = (
+            {
+                2: mode,
+                protocol.SPP_FIRMWARE_VERSION_KEY: firmware,
+                8: bytes((6, 0, 30)),
+                9: bytes((20, 30, 30)),
+                10: b"\xff\xff",
+                11: dark,
+                12: dark,
+                13: self.pro,
+                15: self.effect,
+            }
+            if self.spp_transport
+            else {
+                103: mode,
+                protocol.WIFI_FIRMWARE_VERSION_KEY: firmware,
+                114: [360, 390],
+                115: [1200, 1230],
+                116: 0xFFFF,
+                117: dark,
+                118: dark,
+                120: 4,
+                121: [360, 600, 1080, 1320],
+                122: dark * 4,
+                123: bytes(42),
+            }
+        )
+        if self.spp_transport:
+            self.state[protocol.SPP_MODE_KEY] = mode
+
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True):
+        self.sent.append(bytes(data))
+        if self.deaf:
+            return True
+        if not self.classic:
+            self.state.update(protocol.decode_cbor_update(data))
+        elif data[1] in (0x07, 0x10, 0x11):
+            setattr(self, {0x07: "auto", 0x10: "pro", 0x11: "effect"}[data[1]], bytes(data[2:-1]))
+        return True
+
+    async def request_state(self, *, state_validator=None):
+        if self.classic:
+            manual = bytes((1, 0)) + bytes(6 * self.count)
+            body = {0: manual, 1: self.auto + self.effect, 2: self.pro + self.effect}[self.mode]
+            packet = protocol.old_packet(bytes((0x68, 0x05, self.mode)) + body)
+        else:
+            packet = (b"\xd2" if self.spp_transport else b"") + protocol.cbor_map(self.state)
+        assert self.device.decode_update_packet(packet)
+        return state_validator is None or state_validator(dict(self.state))
+
+
+_LAMPS = ["classic4", "classic5", "facebd", "mqtt", "spp"]
+
+
+def _storing_device(transport, **lamp):
+    device = _preview_device(transport)
+    device.client = _StoringLamp(device, transport, **lamp)
+    return device
+
+
+async def _act(device, action, user=None, **data):
+    """Run a registered action, optionally as a signed-in user."""
+    hass = _FakeHass(device)
+    hass.auth = SimpleNamespace(async_get_user=AsyncMock(return_value=user))
+    _register_services(hass)
+    context = SimpleNamespace(user_id="user" if user else None)
+    with patch("custom_components.fluvalble.schedule_editor.asyncio.sleep", AsyncMock()):
+        await hass.services.handlers[(DOMAIN, action)](SimpleNamespace(data=data, context=context))
+
+
+def _levels(device, value):
+    return {channel: value for channel in device.numbers()}
+
+
+def _auto(device, **changes):
+    return {
+        "sunrise": "07:00",
+        "sunrise_ramp": 60,
+        "sunset": "20:00",
+        "sunset_ramp": 60,
+        "day": _levels(device, 80),
+        "night": _levels(device, 5),
+        **changes,
+    }
+
+
+def _points(device, *times):
+    return [{"time": time, **_levels(device, 10 + index)} for index, time in enumerate(times)]
+
+
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_auto_schedule_action_writes_the_whole_schedule(transport):
+    async def run():
+        device = _storing_device(transport)
+        lamp = device.client
+        day, night = bytes([80] * lamp.count), bytes([5] * lamp.count)
+
+        def stored():
+            return _native_schedule_readback(device)["auto"]
+
+        await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert stored() == {
+            "sunrise": "07:00",
+            "sunrise_ramp": 60,
+            "sunset": "20:00",
+            "sunset_ramp": 60,
+            "sleep": None,
+            "day_levels": list(day),
+            "night_levels": list(night),
+        }
+        await _act(device, "set_native_auto_schedule", schedule=_auto(device, sleep="23:00"))
+        assert stored()["sleep"] == "23:00"
+        await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert stored()["sleep"] is None
+
+        classic = bytes((0x68, 0x07, 7, 0, 8, 0)) + day + bytes((19, 0, 20, 0)) + night
+        expected = {
+            "classic": [protocol.old_packet(classic + block) for block in (b"\0\x16\0", b"\1\x17\0", b"\0\x17\0")],
+            "facebd": [
+                protocol.cbor_map({114: [420, 480], 115: [1140, 1200], 116: sleep, 117: day, 118: night})
+                for sleep in (0xFFFF, 1380, 0xFFFF)
+            ],
+            "spp": [
+                protocol.spp_command({8: b"\7\0\x3c", 9: b"\x14\0\x3c", 10: sleep, 11: day, 12: night})
+                for sleep in (b"\xff\xff", b"\x17\0", b"\xff\xff")
+            ],
+        }
+        expected["mqtt"] = expected["facebd"]
+        assert lamp.sent == expected[transport.rstrip("45")]
+        assert device.values["mode"] == "automatic"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_professional_schedule_action_adds_and_deletes_points(transport):
+    async def run():
+        device = _storing_device(transport, mode=2)
+        lamp = device.client
+
+        def times():
+            return [point["time"] for point in _native_schedule_readback(device)["professional"]]
+
+        six = _points(device, "22:00", "06:00", "08:00", "12:00", "18:00", "20:00")
+        await _act(device, "set_native_pro_schedule", points=six)
+        assert times() == ["06:00", "08:00", "12:00", "18:00", "20:00", "22:00"]
+        assert _native_schedule_readback(device)["professional"][-1]["channel_1"] == 10
+        await _act(device, "set_native_pro_schedule", points=[*six, *_points(device, "23:59")])
+        assert times()[-1] == "23:59"
+        await _act(device, "set_native_pro_schedule", points=six[:4])
+        assert times() == ["06:00", "08:00", "12:00", "22:00"]
+
+        limit = 10 if lamp.classic else 12
+        most = [f"{hour:02d}:00" for hour in range(limit)]
+        await _act(device, "set_native_pro_schedule", points=_points(device, *most))
+        assert times() == most
+        count = len(lamp.sent)
+        for refused, message in (
+            (_points(device, *most, "23:00"), f"4 to {limit} timepoints"),
+            (six[:3], f"4 to {limit} timepoints"),
+            ([*six[:4], six[0]], "duplicate"),
+            ([*six[:4], {"time": "09:00", "channel_1": 1}], "each of the light's channels"),
+            ([*six[:4], {**_levels(device, 101), "time": "09:00"}], "0 to 100"),
+            ([*six[:4], {**_levels(device, 1), "time": "9:00"}], "in quotes"),
+        ):
+            with pytest.raises(HomeAssistantError, match=message):
+                await _act(device, "set_native_pro_schedule", points=refused)
+        assert len(lamp.sent) == count
+
+    asyncio.run(run())
+
+
+_THUNDER = {"start": "20:00", "end": "20:30", "effect": "Sun and lightning", "weekdays": ["wednesday", "monday"]}
+
+
+@pytest.mark.parametrize(
+    "transport,firmware,limit",
+    [("classic4", 0, 1), ("facebd", 6, 1), ("facebd", 7, 7), ("mqtt", 10, 7), ("spp", 10, 1)],
+)
+def test_effect_schedule_action_sets_switches_off_and_deletes(transport, firmware, limit):
+    async def run():
+        device = _storing_device(transport, firmware=firmware)
+        lamp = device.client
+        effect = 2 if transport == "spp" else 3
+
+        def frame(*records):
+            blob = b"".join(records).ljust(limit * 6, b"\0")
+            if lamp.classic:
+                return protocol.old_packet(b"\x68\x11" + blob)
+            return protocol.spp_command({15: blob}) if transport == "spp" else protocol.cbor_map({123: blob})
+
+        # Nothing is stored yet: a single window has nothing to switch off.
+        await _act(device, "set_native_effect_schedule", windows=[])
+        assert lamp.sent == ([] if limit == 1 else [frame()])
+        lamp.sent.clear()
+
+        await _act(device, "set_native_effect_schedule", windows=[_THUNDER])
+        assert lamp.sent == [frame(bytes((0x8A, 20, 0, 20, 30, effect)))]
+        stored = {**_THUNDER, "weekdays": ["monday", "wednesday"], "enabled": True}
+        assert _native_schedule_readback(device)["effects"] == [stored]
+        assert _native_schedule_readback(device)["effect_windows"] == limit
+
+        weekend = {**_THUNDER, "end": "01:00", "weekdays": ["saturday", "sunday"], "enabled": False}
+        if limit == 7:
+            await _act(device, "set_native_effect_schedule", windows=[_THUNDER, weekend])
+            assert lamp.sent[-1] == frame(bytes((0x8A, 20, 0, 20, 30, effect)), bytes((0x41, 20, 0, 1, 0, effect)))
+        else:
+            with pytest.raises(HomeAssistantError, match="at most 1 timed effect"):
+                await _act(device, "set_native_effect_schedule", windows=[_THUNDER, weekend])
+
+        await _act(device, "set_native_effect_schedule", windows=[])
+        if limit == 7:
+            assert lamp.sent[-1] == frame()
+            assert _native_schedule_readback(device)["effects"] == []
+        else:
+            assert lamp.sent[-1] == frame(bytes((0x0A, 20, 0, 20, 30, effect)))
+            assert _native_schedule_readback(device)["effects"] == [{**stored, "enabled": False}]
+        assert device.values["mode"] == "automatic"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "transport,windows,message",
+    [
+        ("facebd", [{**_THUNDER, "start": "00:00", "end": "00:00"}], "both start and end"),
+        ("facebd", [{**_THUNDER, "weekdays": []}], "at least one weekday"),
+        ("facebd", [{**_THUNDER, "weekdays": ["Mon"]}], "at least one weekday"),
+        ("facebd", [_THUNDER, {**_THUNDER, "weekdays": ["monday"], "enabled": False}], "one timed effect only"),
+        ("facebd", [{**_THUNDER, "weekdays": [day]} for day in EFFECT_WEEKDAYS] + [_THUNDER], "at most 7"),
+        ("facebd", [{**_THUNDER, "effect": "Rain"}], "no effect named Rain"),
+        ("facebd", [{**_THUNDER, "effect": "off"}], "no effect named off"),
+        ("facebd", [{**_THUNDER, "start": "24:00"}], "time"),
+        ("spp", [{**_THUNDER, "effect": "Thunderstorm"}], "no effect named Thunderstorm"),
+        ("classic5", [_THUNDER], "no timed effects"),
+    ],
+)
+def test_effect_schedule_action_refuses_before_sending(transport, windows, message):
+    async def run():
+        device = _storing_device(transport)
+        with pytest.raises(HomeAssistantError, match=message):
+            await _act(device, "set_native_effect_schedule", windows=windows)
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        ({"sunrise": "19:00"}, "touch or overlap"),
+        ({"sunrise": "18:00"}, "touch or overlap"),
+        ({"sunrise": "20:00"}, "touch or overlap"),
+        ({"sunrise_ramp": 241}, "ramp"),
+        ({"sleep": "20:00"}, "after sunset and before sunrise"),
+        ({"sleep": "19:30"}, "after sunset and before sunrise"),
+        ({"sleep": "07:00"}, "after sunset and before sunrise"),
+        ({"sleep": "07:30"}, "after sunset and before sunrise"),
+        ({"sleep": "12:00"}, "after sunset and before sunrise"),
+        ({"day": {f"channel_{index}": 101 for index in range(1, 5)}}, "0 to 100"),
+        ({"night": {f"channel_{index}": 1 for index in range(1, 6)}}, "physical channels"),
+        ({"night": {f"channel_{index}": 1 for index in (1, 2, 3, 5)}}, "0 to 100"),
+    ],
+)
+def test_auto_schedule_action_refuses_before_sending(changes, message):
+    async def run():
+        device = _storing_device("classic4")
+        with pytest.raises(HomeAssistantError, match=message):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device, **changes))
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["classic4", "facebd", "spp"])
+@pytest.mark.parametrize(
+    "action,field,mode,message",
+    [
+        ("set_native_auto_schedule", "schedule", 0, "Select Automatic mode"),
+        ("set_native_auto_schedule", "schedule", 2, "Select Automatic mode"),
+        ("set_native_pro_schedule", "points", 1, "Select Professional mode"),
+        ("set_native_effect_schedule", "windows", 0, "Select Automatic or Professional mode"),
+    ],
+)
+def test_schedule_actions_name_the_mode_to_select(transport, action, field, mode, message):
+    async def run():
+        device = _storing_device(transport, mode=mode)
+        value = {
+            "schedule": _auto(device),
+            "points": _points(device, "06:00", "08:00", "12:00", "18:00"),
+            "windows": [_THUNDER],
+        }[field]
+        with pytest.raises(HomeAssistantError, match=message):
+            await _act(device, action, **{field: value})
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
+def test_classic_light_without_night_shutoff_refuses_only_switching_it_on():
+    async def run():
+        device = _storing_device("classic4")
+        lamp = device.client
+        lamp.auto = lamp.auto[:-3]
+        with pytest.raises(HomeAssistantError, match="no night shutoff"):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device, sleep="23:00"))
+        assert not lamp.sent
+        await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert len(lamp.sent[0]) == 2 + 16 + 1
+        assert _native_schedule_readback(device)["night_shutoff"] is False
+
+    asyncio.run(run())
+
+
+def test_schedule_actions_need_an_administrator_and_a_confirmed_write():
+    async def run():
+        device = _storing_device("facebd")
+        lamp = device.client
+        with pytest.raises(Unauthorized):
+            await _act(device, "set_native_effect_schedule", user=SimpleNamespace(is_admin=False), windows=[_THUNDER])
+        assert not lamp.sent
+        await _act(device, "set_native_effect_schedule", user=SimpleNamespace(is_admin=True), windows=[_THUNDER])
+        assert len(lamp.sent) == 1
+        lamp.deaf = True
+        with pytest.raises(HomeAssistantError, match="did not confirm"):
+            await _act(device, "set_native_effect_schedule", windows=[])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["classic4", "facebd"])
+def test_schedule_action_stops_a_running_preview_first(transport):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_start_preview()
+        await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert not device.preview_running
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        assert device.client.sent[-2] == stop
+
+    asyncio.run(run())
+
+
+def _save_whole(device, *, is_admin=True, **msg):
+    """Send the card's save command for a whole schedule and return the connection mock."""
+    from custom_components.fluvalble.schedule_editor import async_setup_editor
+
+    hass = _FakeHass(device)
+    hass.http = SimpleNamespace(register_static_path=MagicMock())
+    hass.config_entries = SimpleNamespace(async_get_entry=lambda _: SimpleNamespace(domain=DOMAIN, entry_id="entry_1"))
+    connection = SimpleNamespace(
+        user=SimpleNamespace(is_admin=is_admin), send_result=MagicMock(), send_error=MagicMock()
+    )
+    editor = "custom_components.fluvalble.schedule_editor"
+
+    async def run():
+        await async_setup_editor(hass)
+        await register.call_args_list[2].args[1](hass, connection, {"id": 7, "entry_id": "entry_1", **msg})
+
+    with (
+        patch.dict(sys.modules, {"homeassistant.components.frontend": SimpleNamespace(add_extra_js_url=MagicMock())}),
+        patch(f"{editor}.vol.Any", lambda *args: object, create=True),
+        patch(f"{editor}.asyncio.sleep", AsyncMock()),
+        patch(f"{editor}.websocket_api.async_register_command") as register,
+        patch("custom_components.fluvalble.entry_runtime_data", return_value=hass.data[DOMAIN]["entry_1"]),
+    ):
+        asyncio.run(run())
+    return connection
+
+
+@pytest.mark.parametrize("transport", ["classic4", "facebd", "spp"])
+def test_card_saves_whole_schedules_against_what_it_read(transport):
+    device = _storing_device(transport)
+    asyncio.run(device.async_refresh_state(schedule="active"))
+    payload = asyncio.run(_async_schedule_payload(_FakeHass(device), "entry_1"))
+    old = payload["colour_editor"]["auto"]
+    new = {**old, "sleep": {"hour": 23, "minute": 15}, "day_levels": [70] * device.client.count}
+
+    connection = _save_whole(device, schedule="auto", value=new, baseline=old)
+    connection.send_result.assert_called_once_with(7, {"schedule": new})
+    count = len(device.client.sent)
+
+    connection = _save_whole(device, schedule="auto", value=old, baseline=old)
+    connection.send_error.assert_called_once_with(7, "save_failed", "Schedule changed. Reload it before saving")
+    connection = _save_whole(device, schedule="auto", value=[], baseline=new)
+    assert connection.send_error.call_args.args[1] == "save_failed"
+    with pytest.raises(Unauthorized):
+        _save_whole(device, is_admin=False, schedule="auto", value=old, baseline=new)
+    assert len(device.client.sent) == count
+
+    window = {**_THUNDER, "weekdays": ["monday"], "enabled": True}
+    connection = _save_whole(device, schedule="effects", value=[window], baseline=payload["fixture"]["effects"])
+    connection.send_result.assert_called_once_with(7, {"schedule": [window]})
+
+
+def test_readback_tells_the_card_what_the_light_can_store():
+    keys = ("effect_windows", "professional_points", "night_shutoff", "preview_running")
+
+    async def run(transport):
+        device = _storing_device(transport)
+        await device.async_refresh_state(schedule="active")
+        readback = _native_schedule_readback(device)
+        return [readback[key] for key in keys]
+
+    assert asyncio.run(run("classic5")) == [0, [4, 10], True, False]
+    assert asyncio.run(run("mqtt")) == [7, [4, 12], True, False]
+    assert asyncio.run(run("spp")) == [1, [4, 12], True, False]
+    empty = _native_schedule_readback(None)
+    assert [empty[key] for key in keys] == [0, None, False, False]
+
+
+def test_effect_window_without_weekdays_stays_readable():
+    windows = protocol.decode_wifi_effect_schedule({123: bytes((0x80, 20, 0, 20, 30, 3)).ljust(42, b"\0")})
+    assert _normalize_effect_schedule(windows)[0]["weekdays"] == []

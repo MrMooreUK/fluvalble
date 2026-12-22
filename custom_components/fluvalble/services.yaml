@@ -135,3 +135,103 @@ stop_preview:
       selector:
         device:
           integration: fluvalble
+
+set_native_auto_schedule:
+  name: Set the light's Auto schedule
+  description: Replace the whole Auto schedule stored on the light. Select Automatic mode first. Needs an administrator. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose Auto schedule should be replaced.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+    schedule:
+      name: Auto schedule
+      description: Times in quotes, ramps in minutes (0-240) and a day and night level (0-100) for each channel of your light. The sunset ramp ends at the sunset time. Leave out sleep to switch the night shutoff off.
+      required: true
+      example:
+        sunrise: "08:00"
+        sunrise_ramp: 60
+        sunset: "20:00"
+        sunset_ramp: 60
+        sleep: "23:00"
+        day:
+          channel_1: 80
+          channel_2: 70
+          channel_3: 60
+          channel_4: 50
+        night:
+          channel_1: 0
+          channel_2: 5
+          channel_3: 0
+          channel_4: 0
+      selector:
+        object:
+
+set_native_pro_schedule:
+  name: Set the light's Professional schedule
+  description: Replace all Professional timepoints stored on the light. Select Professional mode first. Needs an administrator. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose Professional schedule should be replaced.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+    points:
+      name: Timepoints
+      description: 4 to 12 timepoints (at most 10 on first-generation lights), each with a time in quotes and a level (0-100) for each channel of your light.
+      required: true
+      example:
+        - time: "08:00"
+          channel_1: 0
+          channel_2: 0
+          channel_3: 0
+          channel_4: 0
+        - time: "12:00"
+          channel_1: 80
+          channel_2: 70
+          channel_3: 60
+          channel_4: 50
+        - time: "20:00"
+          channel_1: 20
+          channel_2: 20
+          channel_3: 10
+          channel_4: 10
+        - time: "22:00"
+          channel_1: 0
+          channel_2: 0
+          channel_3: 0
+          channel_4: 0
+      selector:
+        object:
+
+set_native_effect_schedule:
+  name: Set the light's timed effects
+  description: Replace all timed effects stored on the light. Select Automatic or Professional mode first. Needs an administrator. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose timed effects should be replaced.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+    windows:
+      name: Timed effects
+      description: Each needs start and end in quotes, an effect from the light's effect list and at least one weekday; enabled is optional. A weekday fits in one timed effect only. Some lights store seven, others one. An empty list removes them all, or switches the effect off on lights that store one.
+      required: true
+      example:
+        - start: "12:00"
+          end: "12:10"
+          effect: Sun and lightning
+          weekdays:
+            - monday
+            - wednesday
+            - friday
+          enabled: true
+      selector:
+        object:

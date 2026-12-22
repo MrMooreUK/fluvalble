@@ -22,6 +22,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, format_mac
+from homeassistant.helpers.service import async_register_admin_service
 from .core import (
     CONFIG_ENTRY_VERSION,
     CONF_ACTIVE_TIME,
@@ -32,7 +33,9 @@ from .core import (
 )
 from .core.device import Device
 from .core.discovery import CONF_MODEL, CONF_PRODUCT_ID
+from .core.protocol import OLD_MIN_PRO_POINTS
 from .core.effects import EFFECT_NONE, WEATHER_EFFECTS, effect_name
+from .core.schedule_colours import EFFECT_WEEKDAYS, editor_schedule, has_shutoff, professional_point_limit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -202,19 +205,12 @@ SERVICE_RECALL_MANUAL_PRESET = "recall_manual_preset"
 SERVICE_SAVE_MANUAL_PRESET = "save_manual_preset"
 SERVICE_PREVIEW_NATIVE_SCHEDULE = "preview_native_schedule"
 SERVICE_STOP_PREVIEW = "stop_preview"
+SERVICE_SET_NATIVE_AUTO_SCHEDULE = "set_native_auto_schedule"
+SERVICE_SET_NATIVE_PRO_SCHEDULE = "set_native_pro_schedule"
+SERVICE_SET_NATIVE_EFFECT_SCHEDULE = "set_native_effect_schedule"
 SERVICES_REGISTERED = "services_registered"
 WEBSOCKET_REGISTERED = "websocket_registered"
 NATIVE_SCHEDULE_CHANNELS = tuple(f"channel_{index}" for index in range(1, 6))
-# Wire order of the timed-effect flags: bit 0 is Sunday.
-NATIVE_EFFECT_WEEKDAYS = (
-    "sunday",
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-)
 SERVICE_TARGET_FIELDS: dict[Any, Any] = {
     vol.Optional(ATTR_DEVICE_ID): str,
     # Retain historical selectors for saved automations. They are intentionally
@@ -262,6 +258,43 @@ CHANNEL_SERVICE_SCHEMA = vol.Schema(
 )
 
 PREVIEW_SERVICE_SCHEMA = vol.Schema(SERVICE_TARGET_FIELDS)
+
+# Shapes only: core/schedule_colours.py checks the values, for these actions and the card alike.
+_CHANNEL_LEVELS: dict[Any, Any] = {
+    **{vol.Required(channel): int for channel in NATIVE_SCHEDULE_CHANNELS[:4]},
+    vol.Optional(NATIVE_SCHEDULE_CHANNELS[4]): int,
+}
+AUTO_SCHEDULE_SERVICE_SCHEMA = vol.Schema(
+    {
+        **SERVICE_TARGET_FIELDS,
+        vol.Required("schedule"): {
+            vol.Required("sunrise"): str,
+            vol.Required("sunrise_ramp"): int,
+            vol.Required("sunset"): str,
+            vol.Required("sunset_ramp"): int,
+            vol.Optional("sleep"): str,
+            vol.Required("day"): _CHANNEL_LEVELS,
+            vol.Required("night"): _CHANNEL_LEVELS,
+        },
+    }
+)
+PRO_SCHEDULE_SERVICE_SCHEMA = vol.Schema(
+    {**SERVICE_TARGET_FIELDS, vol.Required("points"): [{vol.Required("time"): str, **_CHANNEL_LEVELS}]}
+)
+EFFECT_SCHEDULE_SERVICE_SCHEMA = vol.Schema(
+    {
+        **SERVICE_TARGET_FIELDS,
+        vol.Required("windows"): [
+            {
+                vol.Required("start"): str,
+                vol.Required("end"): str,
+                vol.Required("effect"): str,
+                vol.Required("weekdays"): [str],
+                vol.Optional("enabled"): bool,
+            }
+        ],
+    }
+)
 
 MANUAL_PRESET_SERVICE_SCHEMA = vol.Schema(
     {
@@ -765,6 +798,35 @@ def _register_services(hass: HomeAssistant) -> None:
         if not await device.async_stop_preview():
             raise _command_error(device.command_error_message())
 
+    async def save_schedule(call: ServiceCall, kind: str, value: Any) -> None:
+        from .schedule_editor import async_save_schedule
+
+        device = get_device(call)
+        try:
+            await async_save_schedule(device, kind, value)
+        except ValueError as err:
+            raise _command_error(str(err)) from err
+
+    async def async_set_native_auto_schedule(call: ServiceCall) -> None:
+        schedule = {"sleep": None, **call.data["schedule"]}
+        for name in ("day", "night"):
+            levels = schedule.pop(name)
+            schedule[f"{name}_levels"] = [levels.get(channel) for channel in NATIVE_SCHEDULE_CHANNELS[: len(levels)]]
+        await save_schedule(call, "auto", schedule)
+
+    async def async_set_native_pro_schedule(call: ServiceCall) -> None:
+        await save_schedule(call, "professional", call.data["points"])
+
+    async def async_set_native_effect_schedule(call: ServiceCall) -> None:
+        await save_schedule(call, "effects", [{"enabled": True, **window} for window in call.data["windows"]])
+
+    # These replace what the light stores, so a signed-in user must be an administrator.
+    for service, handler, schema in (
+        (SERVICE_SET_NATIVE_AUTO_SCHEDULE, async_set_native_auto_schedule, AUTO_SCHEDULE_SERVICE_SCHEMA),
+        (SERVICE_SET_NATIVE_PRO_SCHEDULE, async_set_native_pro_schedule, PRO_SCHEDULE_SERVICE_SCHEMA),
+        (SERVICE_SET_NATIVE_EFFECT_SCHEDULE, async_set_native_effect_schedule, EFFECT_SCHEDULE_SERVICE_SCHEMA),
+    ):
+        async_register_admin_service(hass, DOMAIN, service, handler, schema)
     for service, handler in (
         (SERVICE_PREVIEW_NATIVE_SCHEDULE, async_preview_native_schedule),
         (SERVICE_STOP_PREVIEW, async_stop_preview),
@@ -912,18 +974,16 @@ def _normalize_effect_schedule(schedule: object) -> list[dict[str, Any]] | None:
         if effect not in WEATHER_EFFECTS:
             return None
 
-        weekdays = window.get("weekdays", list(NATIVE_EFFECT_WEEKDAYS))
+        weekdays = window.get("weekdays", list(EFFECT_WEEKDAYS))
         if (
             isinstance(weekdays, list)
-            and len(weekdays) == len(NATIVE_EFFECT_WEEKDAYS)
+            and len(weekdays) == len(EFFECT_WEEKDAYS)
             and all(isinstance(value, bool) for value in weekdays)
         ):
-            weekday_names = [day for day, enabled in zip(NATIVE_EFFECT_WEEKDAYS, weekdays, strict=True) if enabled]
-        elif isinstance(weekdays, list) and all(day in NATIVE_EFFECT_WEEKDAYS for day in weekdays):
+            weekday_names = [day for day, enabled in zip(EFFECT_WEEKDAYS, weekdays, strict=True) if enabled]
+        elif isinstance(weekdays, list) and all(day in EFFECT_WEEKDAYS for day in weekdays):
             weekday_names = list(dict.fromkeys(weekdays))
         else:
-            return None
-        if not weekday_names:
             return None
 
         enabled = window.get("enabled", True)
@@ -953,6 +1013,10 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
             "channels": [],
             "effect_options": [],
             "effect_readback_complete": False,
+            "effect_windows": 0,
+            "professional_points": None,
+            "night_shutoff": False,
+            "preview_running": False,
             "spectrum_profile": None,
             "protocol": None,
             "read_at": None,
@@ -970,6 +1034,11 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
         "channels": [device.entity_name(channel) for channel in device.numbers()],
         "effect_options": [effect for effect in device.effect_list() if effect != EFFECT_NONE],
         "effect_readback_complete": protocol_name in {"facebd", "plant_pro", "spp"},
+        # What this light can store, for the card.
+        "effect_windows": device.effect_window_limit(),
+        "professional_points": [OLD_MIN_PRO_POINTS, professional_point_limit(protocol_name)],
+        "night_shutoff": has_shutoff(device.values.get("native_auto_schedule"), protocol_name),
+        "preview_running": device.preview_running,
         "spectrum_profile": device.spectrum_profile(),
         "protocol": protocol_name,
         "read_at": device.diagnostics.get("native_schedule_readback_at"),
@@ -978,8 +1047,6 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
 
 async def _async_schedule_payload(hass: HomeAssistant, entry_id: str, *, refresh: bool = False) -> dict[str, Any]:
     """Return fixture-owned schedule readback without local draft storage."""
-    from .core.schedule_colours import editor_schedule
-
     device = _runtime_device(hass.data.get(DOMAIN, {}).get(entry_id))
     refresh_ok = None
     if refresh:

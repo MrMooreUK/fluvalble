@@ -1,21 +1,33 @@
-"""Explicit, verified editing of fixture schedule colours and times."""
+"""Explicit, verified writing of the schedules a fixture stores."""
 
 from pathlib import Path
 import asyncio
 import re
 from collections import Counter
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
 
+from .core.effects import EFFECT_NONE
 from .core.schedule_colours import (
     colour_packet,
     replace_schedule_colours,
     editor_schedule,
+    effect_schedule,
     professional_batch_packet,
     replace_professional_batch,
+    whole_schedule,
 )
 from .core.products import product_from_id
+
+# Per schedule: device value, modes it can be written in, and how to say so.
+_SCHEDULES = {
+    "auto": ("native_auto_schedule", ("automatic",), "Automatic"),
+    "professional": ("native_pro_schedule", ("professional",), "Professional"),
+    "effects": ("native_effect_schedule", ("automatic", "professional"), "Automatic or Professional"),
+}
+_ANY_BASELINE: Any = object()
 
 
 def _fixture_labels(hass, entries):
@@ -70,8 +82,57 @@ async def _write_schedule_packet(device, packet, transport):
     return True
 
 
+async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, check=lambda: None):
+    """Read, build, send and read back one schedule; return what the light confirmed.
+
+    build(stored, transport, channel_count) returns the expected schedule and its packet, or raises
+    ValueError before anything is sent. check raises when the light may no longer be used.
+    """
+    from . import _normalize_effect_schedule
+
+    key, modes, mode_name = _SCHEDULES[kind]
+    normalize = _normalize_effect_schedule if kind == "effects" else editor_schedule
+    async with device.command_transaction():
+        check()
+        if not await device.async_refresh_state(schedule=key):
+            raise ValueError("Unable to read the fixture before saving")
+        if device.values.get("mode") not in modes:
+            raise ValueError(f"Select {mode_name} mode on the light first")
+        if baseline is not _ANY_BASELINE and normalize(device.values.get(key)) != baseline:
+            raise ValueError("Schedule changed. Reload it before saving")
+        transport = "facebd" if device._uses_wifi_protocol() else "spp" if device._uses_spp_protocol() else "classic"
+        expected, packet = build(device.values.get(key), transport, len(device.numbers()))
+        check()
+        if packet and not await _write_schedule_packet(device, packet, transport):
+            raise ValueError(device.command_error_message())
+        if packet and not await device.async_refresh_state(schedule=key):
+            raise ValueError("Write sent, but readback failed. Reload to confirm the result")
+        confirmed = normalize(device.values.get(key))
+        if confirmed != expected:
+            raise ValueError("Fixture readback did not confirm the saved schedule. Reload before retrying")
+        return confirmed
+
+
+async def async_save_schedule(device, kind, value, **options):
+    """Replace a whole auto or professional schedule, or all timed effects."""
+    from . import _normalize_effect_schedule
+
+    def build(stored, transport, channel_count):
+        if kind != "effects":
+            return whole_schedule(kind, value, stored, transport=transport, channel_count=channel_count)
+        return effect_schedule(
+            value,
+            _normalize_effect_schedule(stored) or [],
+            transport=transport,
+            limit=device.effect_window_limit(),
+            effects={name: device._native_effect_id(name) for name in device.effect_list() if name != EFFECT_NONE},
+        )
+
+    return await _async_write_schedule(device, kind, build, **options)
+
+
 async def async_setup_editor(hass):
-    """Register one bundled card and its explicit save endpoint."""
+    """Register one bundled card and its explicit save endpoints."""
     from . import DOMAIN, entry_runtime_data
     from homeassistant.components import frontend
 
@@ -96,6 +157,28 @@ async def async_setup_editor(hass):
             _fixture_labels(hass, hass.config_entries.async_entries(DOMAIN)),
         )
 
+    async def write(hass, connection, msg, save, result=lambda schedule: {"schedule": schedule}):
+        """Find the loaded light, run save(device, options) on it and answer the card."""
+        entry = hass.config_entries.async_get_entry(msg["entry_id"])
+        if entry is None or entry.domain != DOMAIN:
+            connection.send_error(msg["id"], "not_found", "Fluval fixture not found")
+            return
+        runtime = entry_runtime_data(hass, entry)
+        device = runtime.device if runtime is not None else None
+        if device is None or getattr(runtime, "unloading", False):
+            connection.send_error(msg["id"], "unavailable", "Fixture unavailable")
+            return
+
+        def check():
+            if entry_runtime_data(hass, entry) is not runtime or getattr(runtime, "unloading", False):
+                raise ValueError("Fixture unavailable")
+
+        try:
+            confirmed = await save(device, {"baseline": msg["baseline"], "check": check})
+            connection.send_result(msg["id"], result(confirmed))
+        except (ValueError, KeyError, TypeError) as err:
+            connection.send_error(msg["id"], "save_failed", str(err))
+
     @websocket_api.websocket_command(
         {
             vol.Required("type"): "fluvalble/save_schedule_colours",
@@ -114,69 +197,51 @@ async def async_setup_editor(hass):
         if "changes" not in msg and ("target" not in msg or "levels" not in msg):
             connection.send_error(msg["id"], "invalid_format", "Provide a schedule target and channel levels")
             return
-        entry = hass.config_entries.async_get_entry(msg["entry_id"])
-        if entry is None or entry.domain != DOMAIN:
-            connection.send_error(msg["id"], "not_found", "Fluval fixture not found")
-            return
-        runtime = entry_runtime_data(hass, entry)
-        device = runtime.device if runtime is not None else None
-        if device is None or getattr(runtime, "unloading", False):
-            connection.send_error(msg["id"], "unavailable", "Fixture unavailable")
-            return
-        try:
-            async with device.command_transaction():
-                if entry_runtime_data(hass, entry) is not runtime or getattr(runtime, "unloading", False):
-                    raise ValueError("Fixture unavailable")
-                key = "native_auto_schedule" if msg["schedule"] == "auto" else "native_pro_schedule"
-                if not await device.async_refresh_state(schedule=key):
-                    raise ValueError("Unable to read the fixture before saving")
-                required_mode = "automatic" if msg["schedule"] == "auto" else "professional"
-                if device.values.get("mode") != required_mode:
-                    raise ValueError("Select the matching schedule mode on the light before editing")
-                current = editor_schedule(device.values.get(key))
-                if current != msg["baseline"]:
-                    raise ValueError("Schedule changed. Reload it before saving")
-                transport = (
-                    "facebd" if device._uses_wifi_protocol() else "spp" if device._uses_spp_protocol() else "classic"
+
+        def build(stored, transport, channel_count):
+            if "changes" in msg:
+                if msg["schedule"] != "professional" or any(key in msg for key in ("target", "levels", "times")):
+                    raise ValueError("Batch edits apply only to Professional timepoints")
+                edit = {"channel_count": channel_count, "changes": msg["changes"]}
+                return replace_professional_batch(stored, **edit), professional_batch_packet(
+                    stored, transport=transport, **edit
                 )
-                if "changes" in msg:
-                    if msg["schedule"] != "professional" or any(key in msg for key in ("target", "levels", "times")):
-                        raise ValueError("Batch edits apply only to Professional timepoints")
-                    expected = replace_professional_batch(
-                        current, channel_count=len(device.numbers()), changes=msg["changes"]
-                    )
-                    packet = professional_batch_packet(
-                        current, transport=transport, channel_count=len(device.numbers()), changes=msg["changes"]
-                    )
-                else:
-                    expected = replace_schedule_colours(
-                        current,
-                        channel_count=len(device.numbers()),
-                        levels=msg["levels"],
-                        target=msg["target"],
-                        times=msg.get("times"),
-                    )
-                    packet = colour_packet(
-                        device.values.get(key),
-                        transport=transport,
-                        channel_count=len(device.numbers()),
-                        levels=msg["levels"],
-                        target=msg["target"],
-                        times=msg.get("times"),
-                    )
-                if entry_runtime_data(hass, entry) is not runtime or getattr(runtime, "unloading", False):
-                    raise ValueError("Fixture unavailable")
-                if packet and not await _write_schedule_packet(device, packet, transport):
-                    raise ValueError(device.command_error_message())
-                if packet and not await device.async_refresh_state(schedule=key):
-                    raise ValueError("Write sent, but readback failed. Reload to confirm the result")
-                confirmed = editor_schedule(device.values.get(key))
-                if confirmed != expected:
-                    raise ValueError("Fixture readback did not confirm the saved schedule. Reload before retrying")
-            connection.send_result(msg["id"], {"schedule": confirmed} if msg["schedule"] == "professional" else True)
-        except (ValueError, KeyError, TypeError) as err:
-            connection.send_error(msg["id"], "save_failed", str(err))
+            edit = {
+                "channel_count": channel_count,
+                "levels": msg["levels"],
+                "target": msg["target"],
+                "times": msg.get("times"),
+            }
+            return replace_schedule_colours(stored, **edit), colour_packet(stored, transport=transport, **edit)
+
+        await write(
+            hass,
+            connection,
+            msg,
+            lambda device, options: _async_write_schedule(device, msg["schedule"], build, **options),
+            lambda schedule: {"schedule": schedule} if msg["schedule"] == "professional" else True,
+        )
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "fluvalble/save_schedule",
+            vol.Required("entry_id"): str,
+            vol.Required("schedule"): vol.In(list(_SCHEDULES)),
+            vol.Required("value"): vol.Any(dict, list),
+            vol.Required("baseline"): vol.Any(dict, list),
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def save_whole(hass, connection, msg):
+        await write(
+            hass,
+            connection,
+            msg,
+            lambda device, options: async_save_schedule(device, msg["schedule"], msg["value"], **options),
+        )
 
     websocket_api.async_register_command(hass, devices)
     websocket_api.async_register_command(hass, save)
+    websocket_api.async_register_command(hass, save_whole)
     hass.data[DOMAIN]["colour_editor_registered"] = True
