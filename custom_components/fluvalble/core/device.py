@@ -50,6 +50,7 @@ from .products import (
     product_id_from_manufacturer_data,
 )
 from .scheduled_state import interpolate_levels, weather_may_be_active
+from .schedule_colours import editor_schedule
 
 if TYPE_CHECKING:
     from .mqtt_client import MqttClient
@@ -109,6 +110,9 @@ PREVIEW_STEP_SECONDS = 2
 TRANSITION_STEP_SECONDS = 30
 PREVIOUS_MODE_RESTORE_DELAY = 3
 DAY_MINUTES = 24 * 60
+# FluvalConnect's preview: position = int(tick * 3.33), one tick per 100 ms.
+PREVIEW_MINUTES_PER_SECOND = 33.3
+PREVIEW_TICK_SECONDS = 0.1
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -255,6 +259,7 @@ class Device:
         self._restore_previous_mode = bool(config_data.get(CONF_RESTORE_PREVIOUS_MODE, DEFAULT_RESTORE_PREVIOUS_MODE))
         self._channel_restore_mode: str | None = None
         self._channel_restore_task: asyncio.Task[None] | None = None
+        self._preview_task: asyncio.Task[None] | None = None
         self._reachability_unsub: Callable[[], None] | None = None
         self._advertisement_time: float | None = None
 
@@ -277,8 +282,14 @@ class Device:
         return bool(self.client or self.conn_info.get("last_seen"))
 
     @contextlib.asynccontextmanager
-    async def command_transaction(self, *, supersede_transition: bool = True) -> AsyncIterator[None]:
-        """Serialize a complete command while allowing nested device helpers."""
+    async def command_transaction(
+        self, *, supersede_transition: bool = True, stop_preview: bool | None = None
+    ) -> AsyncIterator[None]:
+        """Serialize a complete command while allowing nested device helpers.
+
+        A command that supersedes transitions also stops a running preview first;
+        reads and background work pass stop_preview=False.
+        """
         task = asyncio.current_task()
         if task is not None and self._command_transaction_owner is task:
             self._command_transaction_depth += 1
@@ -305,6 +316,8 @@ class Device:
         if supersede_transition:
             self._command_generation += 1
         try:
+            if supersede_transition if stop_preview is None else stop_preview:
+                await self._async_end_preview()
             yield
         finally:
             try:
@@ -317,8 +330,102 @@ class Device:
 
     async def _disconnect_after_use(self) -> None:
         """Release an on-demand BLE link while holding the transaction lock."""
-        if self._active_time < 0 and isinstance(self.client, Client):
+        if self._active_time < 0 and not self.preview_running and isinstance(self.client, Client):
             await self.client.disconnect()
+
+    @property
+    def preview_running(self) -> bool:
+        """Return true while the lamp is being shown its programmed day."""
+        return self._preview_task is not None
+
+    async def async_start_preview(self) -> None:
+        """Show the programmed day in about 43 s; raise ValueError when refused."""
+        async with self.command_transaction():
+            self.cancel_channel_mode_restore()
+            if not await self._async_prepare_command(refresh_state=True) or self.client is None:
+                raise ValueError(self.command_error_message())
+            mode = self.values.get("mode")
+            if mode not in ("automatic", "professional"):
+                raise ValueError("Select Automatic or Professional mode on the light before previewing")
+            curve: tuple[tuple[int, tuple[int, ...]], ...] = ()
+            if self._uses_wifi_protocol() or self._uses_spp_protocol():
+                if not await self._async_send_preview(self._preview_packet(0)):
+                    raise ValueError(self.command_error_message())
+            else:
+                curve = await self._async_read_preview_curve(mode)
+            self._preview_task = asyncio.create_task(self._async_run_preview(curve))
+
+    async def async_stop_preview(self) -> bool:
+        """Stop a running preview; false if the lamp did not take the stop."""
+        async with self.command_transaction(supersede_transition=False, stop_preview=False):
+            return await self._async_end_preview()
+
+    async def _async_read_preview_curve(self, mode: str) -> tuple[tuple[int, tuple[int, ...]], ...]:
+        """Classic lamps only take levels, so read their schedule first."""
+        key = "native_auto_schedule" if mode == "automatic" else "native_pro_schedule"
+        if await self.async_refresh_state(schedule=key):
+            schedule = editor_schedule(self.values.get(key))
+            points = self._classic_auto_schedule_points(schedule) if mode == "automatic" else schedule or []
+            curve = tuple((p["minute"], tuple(p[channel] for channel in self.numbers())) for p in points)
+            if interpolate_levels(curve, 0) is not None:
+                return curve
+        raise ValueError("The light does not report a schedule to preview")
+
+    def _preview_packet(self, value: int) -> bytes:
+        """Position/stop for current controllers; classic has only a stop frame."""
+        if self._uses_wifi_protocol():
+            return protocol.cbor_map({119: value})
+        if self._uses_spp_protocol():
+            return protocol.spp_command({51: value})
+        return protocol.old_packet(bytes((0x68, protocol.OLD_AUTO_PREVIEW_STOP)))
+
+    async def _async_send_preview(self, packet: bytes) -> bool:
+        # Unpaced and unverified; not a user command, so no write diagnostics.
+        return self.client is not None and bool(await self.client.send_now(packet, verify=False, pace=False))
+
+    async def _async_run_preview(self, curve) -> None:
+        """Stream classic levels, or wait while a current lamp runs the day itself."""
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            # Position comes from elapsed time, so a slow link skips frames.
+            while (minute := int((loop.time() - started) * PREVIEW_MINUTES_PER_SECOND)) < DAY_MINUTES - 1:
+                if curve:
+                    levels = interpolate_levels(curve, minute)
+                    frame = bytearray((0x68, protocol.OLD_AUTO_PREVIEW))
+                    for level in levels:
+                        frame.extend(level.to_bytes(2, "big"))
+                    async with self.command_transaction(supersede_transition=False):
+                        if not await self._async_send_preview(protocol.old_packet(frame)):
+                            return
+                elif isinstance(self.client, Client):
+                    self.client.ping()
+                await asyncio.sleep(PREVIEW_TICK_SECONDS)
+            async with self.command_transaction(supersede_transition=False):
+                self._preview_task = None
+                await self._async_send_preview(self._preview_packet(DAY_MINUTES))
+        finally:
+            if self._preview_task is task:
+                self._preview_task = None
+                async with self.command_transaction(supersede_transition=False):
+                    pass  # releases an on-demand link after a failed frame
+
+    async def _async_end_preview(self) -> bool:
+        """Cancel the preview and tell the lamp, inside an active transaction."""
+        task = self._preview_task
+        if task is None or task is asyncio.current_task():
+            return True
+        self._drop_preview()
+        await asyncio.gather(task, return_exceptions=True)
+        return not self.connected or await self._async_send_preview(self._preview_packet(DAY_MINUTES - 1))
+
+    def _drop_preview(self) -> None:
+        """End the preview task without sending anything."""
+        task = self._preview_task
+        if task is not None and task is not asyncio.current_task():
+            self._preview_task = None
+            task.cancel()
 
     def touch_seen(self, *, rssi: int | None = None, notify: bool = True) -> None:
         """Record successful advertisement, connection, or command activity."""
@@ -616,6 +723,7 @@ class Device:
             else:
                 self._schedule_reachability_refresh()
         else:
+            self._drop_preview()
             # Allow clock sync again on the next successful connect (#8).
             self._clock_synced = False
             self._clock_sync_started = False
@@ -2397,10 +2505,10 @@ class Device:
         expected = {key: value for key, value in decoded.items() if key in supported_keys}
         return expected or None
 
-    @serialized_device_command
     async def async_refresh_state(self, *, schedule: str | None = None, manual: bool = False) -> bool:
         """Resolve the controller and request its current state."""
-        async with self.command_transaction(supersede_transition=False):
+        # Reading must not stop a preview.
+        async with self.command_transaction(stop_preview=False):
             return await self._async_refresh_state(schedule=schedule, manual=manual)
 
     async def _async_refresh_state(self, *, schedule: str | None, manual: bool) -> bool:

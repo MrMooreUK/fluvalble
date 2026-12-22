@@ -19,6 +19,7 @@ from custom_components.fluvalble import (
     _normalize_effect_schedule,
     _async_schedule_payload,
 )
+from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
 
 
@@ -313,7 +314,7 @@ async def _async_test_unloaded_light_is_a_translated_operational_error():
 def test_service_descriptions_use_device_picker_and_fixture_language():
     source = (Path(__file__).parents[1] / "custom_components" / "fluvalble" / "services.yaml").read_text()
 
-    assert source.count("integration: fluvalble") == 3
+    assert source.count("integration: fluvalble") == 5
     assert "entry_id:" not in source
     assert "MAC address" not in source
     assert "channel_1:" in source
@@ -481,6 +482,8 @@ def test_only_everyday_control_services_are_registered():
         "set_channels",
         "recall_manual_preset",
         "save_manual_preset",
+        "preview_native_schedule",
+        "stop_preview",
     }
 
 
@@ -546,3 +549,140 @@ def test_spp_editor_payload_normalizes_times_without_altering_readback():
     ]
     assert device.values == before
     device.async_refresh_state.assert_not_awaited()
+
+
+class _PreviewLamp:
+    """Fake fixture link: answers reads and keeps every frame it is sent."""
+
+    raw_facebd = spp_transport = False
+    last_error = None
+
+    def __init__(self, device):
+        self.device = device
+        self.sent = []
+
+    async def ensure_connected(self, **_):
+        return True
+
+    async def request_state(self, *, state_validator=None):
+        self.device._control_readback_revision["mode"] += 1
+        self.device._record_native_schedule_readback(
+            protocol_name="classic",
+            auto={
+                "sunrise": {"hour": 0, "minute": 0, "ramp": 100},
+                "sunset": {"hour": 20, "minute": 0, "ramp": 60},
+                "sleep": None,
+                "day_levels": [100] * len(self.device.numbers()),
+                "night_levels": [0] * len(self.device.numbers()),
+            },
+            professional=None,
+        )
+        return True
+
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True):
+        assert not verify and not pace
+        self.sent.append(bytes(data))
+        return True
+
+
+def _preview_device(transport):
+    if transport == "mqtt":
+        from custom_components.fluvalble.core.mqtt_device import MqttDevice
+
+        device = MqttDevice("Fluval", hass=None, config_data={"mac": "AA:BB:CC:DD:EE:FF", "wifi_mac": "AABBCCDDEEFF"})
+        device.connected = True
+    else:
+        device = _make_device(product_id={"facebd": 532, "spp": 545, "classic4": 328, "classic5": 305}[transport])
+        device._uses_wifi_protocol = lambda: transport == "facebd"
+        device._uses_spp_protocol = lambda: transport == "spp"
+    device.client = _PreviewLamp(device)
+    device._async_ensure_client = AsyncMock(return_value=True)
+    device.values["mode"] = "automatic"
+    return device
+
+
+_PREVIEW_FRAMES = {
+    "facebd": (protocol.cbor_map({119: 0}), protocol.cbor_map({119: 1439}), protocol.cbor_map({119: 1440})),
+    "mqtt": (protocol.cbor_map({119: 0}), protocol.cbor_map({119: 1439}), protocol.cbor_map({119: 1440})),
+    "spp": (protocol.spp_command({51: 0}), protocol.spp_command({51: 1439}), protocol.spp_command({51: 1440})),
+}
+_CLASSIC_STOP = protocol.old_packet(b"\x68\x0c")
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp", "classic4", "classic5"])
+def test_preview_starts_stops_and_leaves_the_mode_alone(transport):
+    async def run():
+        device = _preview_device(transport)
+        sent = device.client.sent
+        await device.async_start_preview()
+        await asyncio.sleep(0.25)
+        assert device.preview_running
+        # Reading state must not stop it.
+        assert await device.async_refresh_state()
+        assert device.preview_running
+        assert await device.async_stop_preview()
+        assert not device.preview_running
+        assert device.values["mode"] == "automatic"
+        if transport in _PREVIEW_FRAMES:
+            assert sent == list(_PREVIEW_FRAMES[transport][:2])
+        else:
+            count = len(device.numbers())
+            frames = sent[:-1]
+            assert sent[-1] == _CLASSIC_STOP
+            assert len(frames) >= 2
+            assert all(frame[:2] == b"\x68\x0b" and len(frame) == 3 + 2 * count for frame in frames)
+            # 00:00 is the night level; the ramp then rises in tenths of a percent.
+            levels = [int.from_bytes(frame[2:4], "big") for frame in frames]
+            assert levels[0] == 0
+            assert levels == sorted(levels) and 0 < levels[-1] <= 1000
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "spp", "classic4"])
+def test_preview_ends_by_itself_with_the_natural_end_value(transport):
+    async def run():
+        device = _preview_device(transport)
+        with patch("custom_components.fluvalble.core.device.PREVIEW_MINUTES_PER_SECOND", 14400):
+            await device.async_start_preview()
+            await asyncio.sleep(0.4)
+        assert not device.preview_running
+        expected = _PREVIEW_FRAMES[transport][2] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        assert device.client.sent[-1] == expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "classic5"])
+def test_preview_is_stopped_before_any_other_command_and_ends_with_the_link(transport):
+    async def run():
+        device = _preview_device(transport)
+        sent = device.client.sent
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        await device.async_start_preview()
+        await asyncio.sleep(0.05)
+        async with device.command_transaction():
+            sent.append(b"command")
+        await asyncio.sleep(0.15)
+        assert sent[-2:] == [stop, b"command"]
+
+        await device.async_start_preview()
+        await asyncio.sleep(0.05)
+        task = device._preview_task
+        device.set_connected(False)
+        count = len(sent)
+        await asyncio.sleep(0.25)
+        assert not device.preview_running and task.done() and len(sent) == count
+
+    asyncio.run(run())
+
+
+def test_preview_refuses_manual_mode_without_sending():
+    async def run():
+        device = _preview_device("spp")
+        device.values["mode"] = "manual"
+        with pytest.raises(ValueError, match="Automatic or Professional"):
+            await device.async_start_preview()
+        assert not device.client.sent and not device.preview_running
+
+    asyncio.run(run())

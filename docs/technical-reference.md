@@ -72,7 +72,12 @@ Timed-effect schedules support up to seven windows, with a weekday assigned to
 no more than one window. The product ID selects either the 11-effect catalogue
 or the four-effect subset. Classic status readback exposes only one embedded
 effect slot, which is not presented as complete fixture-confirmed readback.
-The integration does not provide schedule-writing or preview actions.
+The integration does not provide schedule-writing actions.
+
+Preview is experimental and comes from the app's code only. FACEBD gets CBOR
+`{119: 0}` and FFF0/SPP `{51: 0}` once, then `1439` to stop or `1440` at the
+natural end. Classic controllers get `68 0B` with 16-bit levels in tenths of a
+percent about every 100 ms, then `68 0C`.
 
 FACEBD daylight-saving state is reported through CBOR key `99`. Clock
 synchronization sends the Home Assistant host's UTC offset and Unix time using

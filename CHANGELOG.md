@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Manual presets P1-P4 on current lights (FACEBD and FFF0/SPP), stored in Home
   Assistant, with the same scenes and actions as first-generation lights.
+- Experimental preview of the light's own Auto or Professional schedule, with the
+  actions `fluvalble.preview_native_schedule` and `fluvalble.stop_preview`.
 - First-generation lights show their advertised firmware version in device
   information.
 - Per-fixture BLE connection modes: disconnect when idle (unchanged default),

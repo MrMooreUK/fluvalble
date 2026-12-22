@@ -200,6 +200,8 @@ DISCOVERY_LOG_INTERVAL = 5
 SERVICE_SET_CHANNELS = "set_channels"
 SERVICE_RECALL_MANUAL_PRESET = "recall_manual_preset"
 SERVICE_SAVE_MANUAL_PRESET = "save_manual_preset"
+SERVICE_PREVIEW_NATIVE_SCHEDULE = "preview_native_schedule"
+SERVICE_STOP_PREVIEW = "stop_preview"
 SERVICES_REGISTERED = "services_registered"
 WEBSOCKET_REGISTERED = "websocket_registered"
 NATIVE_SCHEDULE_CHANNELS = tuple(f"channel_{index}" for index in range(1, 6))
@@ -257,6 +259,8 @@ CHANNEL_SERVICE_SCHEMA = vol.Schema(
         vol.Optional("step_seconds", default=30): vol.All(int, vol.Range(min=1, max=3600)),
     }
 )
+
+PREVIEW_SERVICE_SCHEMA = vol.Schema(SERVICE_TARGET_FIELDS)
 
 MANUAL_PRESET_SERVICE_SCHEMA = vol.Schema(
     {
@@ -331,6 +335,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> bo
 
     runtime = FluvalRuntimeData()
     _store_entry_runtime_data(hass, entry, runtime)
+    _stop_preview_with_home_assistant(hass, runtime)
     from .manual_settings import async_manual_settings_storage
 
     attach_manual_settings = await async_manual_settings_storage(hass, entry)
@@ -502,6 +507,7 @@ async def _async_setup_mqtt_entry(hass: HomeAssistant, entry: FluvalConfigEntry)
     device.entry_id = entry.entry_id
     runtime = FluvalRuntimeData(device=device)
     _store_entry_runtime_data(hass, entry, runtime)
+    _stop_preview_with_home_assistant(hass, runtime)
     try:
         attach_manual_settings = await async_manual_settings_storage(hass, entry)
         attach_manual_settings(device)
@@ -523,6 +529,19 @@ async def _async_setup_mqtt_entry(hass: HomeAssistant, entry: FluvalConfigEntry)
         raise
     _register_legacy_options_reload(entry)
     return True
+
+
+def _stop_preview_with_home_assistant(hass: HomeAssistant, runtime: FluvalRuntimeData) -> None:
+    """Do not leave a lamp previewing when Home Assistant closes."""
+    bus = getattr(hass, "bus", None)
+    if bus is None:
+        return
+
+    async def stop(_event) -> None:
+        if runtime.device is not None:
+            await runtime.device.async_stop_preview()
+
+    runtime.unload_callbacks.append(bus.async_listen_once("homeassistant_stop", stop))
 
 
 @callback
@@ -733,6 +752,23 @@ def _register_services(hass: HomeAssistant) -> None:
         if not await device.async_save_manual_preset(call.data["slot"]):
             raise _command_error(device.command_error_message())
 
+    async def async_preview_native_schedule(call: ServiceCall) -> None:
+        device = get_device(call)
+        try:
+            await device.async_start_preview()
+        except ValueError as err:
+            raise _command_error(str(err)) from err
+
+    async def async_stop_preview(call: ServiceCall) -> None:
+        device = get_device(call)
+        if not await device.async_stop_preview():
+            raise _command_error(device.command_error_message())
+
+    for service, handler in (
+        (SERVICE_PREVIEW_NATIVE_SCHEDULE, async_preview_native_schedule),
+        (SERVICE_STOP_PREVIEW, async_stop_preview),
+    ):
+        hass.services.async_register(DOMAIN, service, handler, schema=PREVIEW_SERVICE_SCHEMA)
     hass.services.async_register(
         DOMAIN,
         SERVICE_SET_CHANNELS,
@@ -1048,6 +1084,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> b
 
     if isinstance(runtime, FluvalRuntimeData) and runtime.device is not None:
         runtime.device.cancel_reachability_refresh()
+        if getattr(runtime.device, "preview_running", False):
+            await runtime.device.async_stop_preview()
         await runtime.device.async_cancel_channel_mode_restore()
         client = runtime.device.client
         if client is not None:

@@ -260,7 +260,7 @@ class MqttClient:
                     self.status_callback(False)
                 return False
 
-    async def send_now(self, data, *, expected_state=None, verify=True) -> bool:
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True) -> bool:
         async with self._command_lock:
             await self._preempt_poll()
             self.last_write_verified = False

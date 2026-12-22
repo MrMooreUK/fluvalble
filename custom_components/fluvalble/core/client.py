@@ -864,6 +864,7 @@ class Client:
         *,
         expected_state: dict[int, object] | None = None,
         verify: bool = True,
+        pace: bool = True,
     ) -> bool:
         """Connect and write a packet before returning to Home Assistant."""
         async with self._command_lock:
@@ -874,11 +875,12 @@ class Client:
                 self.last_confirmed_state = {}
                 self.last_verification_mismatches = {}
                 client = await self._ensure_client()
-                if self.wake_read_uuid:
+                if self.wake_read_uuid and pace:
                     with contextlib.suppress(BleakError):
                         await client.read_gatt_char(self.wake_read_uuid)
 
-                await self._wait_for_command_gap()
+                if pace:  # preview frames go about every 100 ms
+                    await self._wait_for_command_gap()
 
                 self._state_update_event.clear()
                 self._observed_state = {}

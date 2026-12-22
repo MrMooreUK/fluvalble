@@ -304,6 +304,16 @@ saving. Use Fluval Connect to create schedules or add/remove timepoints.
 Saving requires a Home Assistant administrator. The card does not preview
 output or write drafts automatically.
 
+### Preview (experimental)
+
+The action **Preview the light's schedule** (`fluvalble.preview_native_schedule`)
+shows the stored Auto or Professional day on the light in about 43 seconds. The
+light must be in Automatic or Professional mode, and stays in that mode.
+**Stop preview** (`fluvalble.stop_preview`) or any other command ends it.
+First-generation lights get their levels from Home Assistant, so the Bluetooth
+link stays open until the preview ends. This follows the FluvalConnect app's
+code and has not been tried on a real light.
+
 Use **Fluval Connect** for full schedule setup directly on the light. Home Assistant
 provides light controls, channel sliders, supported effects, mode selection and
 schedule readback and editing of existing times and colours.
@@ -312,8 +322,8 @@ Select Auto or Professional to run the corresponding saved hardware schedule.
 See [hardware schedules](docs/hardware-schedules.md) for the programming workflow.
 
 Under **Developer tools → Actions**, the integration provides exact channel
-control and manual preset recall/save. Schedule programming, timed-weather
-editing, and schedule previews belong in Fluval Connect.
+control, manual preset recall/save and schedule preview. Schedule programming
+and timed-weather editing belong in Fluval Connect.
 
 The `fluvalble.set_channels` action uses neutral `channel_1` through
 `channel_5` field names because the physical emitter assigned to each position

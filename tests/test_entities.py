@@ -72,7 +72,7 @@ def _make_device(*, active_time: int = 120):
 
 
 def test_turn_off_only_sends_power_command():
-    """Retiring previews must not introduce an intermediate colour write."""
+    """Turning off must not introduce an intermediate colour write."""
 
     async def run():
         device = _make_device()
@@ -82,7 +82,7 @@ def test_turn_off_only_sends_power_command():
         await entity.async_turn_off()
         device.async_set_switch.assert_awaited_once_with("led_on_off", False)
         device.async_apply_channels.assert_not_awaited()
-        assert not hasattr(device, "async_stop_preview")
+        assert not device.preview_running
 
     asyncio.run(run())
 

@@ -111,3 +111,27 @@ save_manual_preset:
           max: 4
           step: 1
           mode: box
+
+preview_native_schedule:
+  name: Preview the light's schedule
+  description: The light shows its stored Auto or Professional day in about 43 seconds, then carries on. It must be in Automatic or Professional mode. Any other command stops the preview. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light to preview.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+
+stop_preview:
+  name: Stop preview
+  description: Stop a running schedule preview.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose preview should stop.
+      required: true
+      selector:
+        device:
+          integration: fluvalble

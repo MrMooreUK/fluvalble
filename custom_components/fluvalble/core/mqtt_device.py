@@ -33,6 +33,7 @@ class MqttDevice(Device):
         if connected:
             self.touch_seen(notify=False)
         else:
+            self._drop_preview()
             self._clock_synced = False
             self._clock_sync_started = False
         for handler in self.updates_connect:
