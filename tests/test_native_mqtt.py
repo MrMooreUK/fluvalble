@@ -1,6 +1,7 @@
 """Offline native MQTT fixture tests; no network, broker or BLE hardware."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -861,6 +862,43 @@ async def test_native_manual_preset_saves_and_recalls_over_mqtt(broker):
         expected = protocol.wifi_all_zone_packet(list(saved_mix.values())).hex()
         assert any(expected in c.args[2] for c in broker.async_publish.await_args_list)
         assert [d.values[c] for c in saved_mix] == list(saved_mix.values())
+    finally:
+        await d.client.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_clock_syncs_each_connection_and_after_offset_change(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    hours = 2
+    d._local_now = lambda: datetime(2026, 6, 1, 12, tzinfo=timezone(timedelta(hours=hours)))
+    broker.state[protocol.WIFI_TZ_OFFSET_KEY] = 0
+
+    async def writes():
+        """Run one read, then return the clock and offset values it caused to be sent."""
+        broker.async_publish.reset_mock()
+        assert await d.client.request_state()
+        if d._clock_resync_task:
+            await d._clock_resync_task
+        sent = [
+            protocol.decode_cbor_map(bytes.fromhex(c.args[2].split("param:")[1][:-2]))
+            for c in broker.async_publish.await_args_list
+            if "type:property_set" in c.args[2]
+        ]
+        return [sorted(packet) for packet in sent], [p[101] for p in sent if 101 in p]
+
+    clock_then_offset = [[protocol.WIFI_CLOCK_MS_KEY], [protocol.WIFI_TZ_OFFSET_KEY]]
+    try:
+        await d.client.start()
+        assert await writes() == (clock_then_offset, [120])
+        assert await writes() == ([], [])
+        hours = 1
+        assert await writes() == (clock_then_offset, [60])
+        d.client._broker_status(False)
+        assert await writes() == (clock_then_offset, [60])
     finally:
         await d.client.stop()
 

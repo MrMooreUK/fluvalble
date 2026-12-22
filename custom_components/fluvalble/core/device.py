@@ -233,6 +233,8 @@ class Device:
         self._scheduled_power_off = False
         self._control_readback_revision = {key: 0 for key in ("mode", "led_on_off", *NUMBERS)}
         self._clock_sync_started = False
+        self._clock_sync_offset: timedelta | None = None
+        self._clock_resync_task: asyncio.Task[None] | None = None
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
         self._queued_transactions = 0
@@ -347,6 +349,9 @@ class Device:
 
     async def async_cancel_channel_mode_restore(self) -> None:
         """Cancel and finish a pending mode-restoration task during unload."""
+        if self._clock_resync_task is not None:
+            self._clock_resync_task.cancel()
+            await asyncio.gather(self._clock_resync_task, return_exceptions=True)
         task = self._channel_restore_task
         self.cancel_channel_mode_restore()
         if task is not None and task is not asyncio.current_task():
@@ -2164,7 +2169,26 @@ class Device:
         """Run the APK's clock, state-read, and timezone initialization sequence."""
         if self._clock_synced and not force:
             return True
+        return await self._async_sync_clock_now(force=force)
 
+    def _clock_resync_due(self) -> bool:
+        """The lamp keeps local time, so a summer/winter change makes it wrong."""
+        return self._clock_synced and self._clock_sync_offset not in (None, self._local_now().utcoffset())
+
+    def _schedule_clock_resync(self) -> None:
+        """Called from periodic paths of a live link; never opens a connection."""
+        task = self._clock_resync_task
+        if self.connected and self._clock_resync_due() and (task is None or task.done()):
+            self._clock_resync_task = asyncio.create_task(self._async_resync_clock())
+
+    async def _async_resync_clock(self) -> None:
+        # A background sync must not interrupt a running channel transition.
+        async with self.command_transaction(supersede_transition=False):
+            if self.connected and self._clock_resync_due():
+                await self._async_sync_clock_now(force=True)
+
+    async def _async_sync_clock_now(self, *, force: bool) -> bool:
+        """Sync inside an active command transaction."""
         # Session initialization invokes the clock callbacks, which acquire
         # _clock_sync_lock themselves. Never await it while holding that lock.
         if self.client is None and not await self._async_ensure_client():
@@ -2186,7 +2210,9 @@ class Device:
                 return False
 
             try:
-                await self.client.request_state()
+                # A failed MQTT read ends that connection; the next one syncs again.
+                if not await self.client.request_state() and self.conn_info.get("transport") == "local_mqtt":
+                    return False
             except (TimeoutError, BleakError) as err:
                 _LOGGER.debug("Unable to read Fluval state during clock sync", exc_info=err)
 
@@ -2213,6 +2239,7 @@ class Device:
 
         self._clock_synced = True
         self._clock_sync_started = False
+        self._clock_sync_offset = self._local_now().utcoffset()
         self.diagnostics.update(
             {
                 "status": "clock_synced",
@@ -2529,6 +2556,7 @@ class Device:
             ready_callback=self._async_on_client_ready,
             state_ready_callback=self._async_on_client_state_ready,
             state_validator=self._initial_state_complete,
+            heartbeat_callback=self._schedule_clock_resync,
         )
 
     def _local_now(self) -> datetime:

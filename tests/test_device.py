@@ -1,7 +1,7 @@
 """Tests for Fluval device schedule and channel behavior."""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -2614,3 +2614,57 @@ def test_classic_advertisement_fills_firmware_version():
     assert device.product_id == 328
     assert device.firmware_version == "103"
     assert updates[-1] == "103"
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_ble_heartbeat_resyncs_clock_only_after_offset_change_on_a_live_link(connected):
+    async def run():
+        device = _make_device(name="AquaSky2.0_Test", product_id=328)
+        hours = 2
+        device._local_now = lambda: datetime(2026, 6, 1, 12, tzinfo=timezone(timedelta(hours=hours)))
+        device.client = SimpleNamespace(
+            command_write_uuid="00001001",
+            ensure_connected=AsyncMock(return_value=True),
+            request_state=AsyncMock(return_value=True),
+            disconnect=AsyncMock(),
+            observed_state={},
+        )
+        device._async_send_packet = AsyncMock(return_value=True)
+        assert await device.async_sync_clock()
+        device._async_send_packet.reset_mock()
+        device.client.ensure_connected.reset_mock()
+        device.connected = connected
+
+        device._schedule_clock_resync()
+        assert device._clock_resync_task is None
+        hours = 1
+        device._schedule_clock_resync()
+
+        if not connected:
+            assert device._clock_resync_task is None
+            device.client.ensure_connected.assert_not_awaited()
+            return
+        await device._clock_resync_task
+        device._async_send_packet.assert_awaited_once_with(protocol.old_clock_packet(device._local_now()), verify=False)
+
+    asyncio.run(run())
+
+
+def test_ble_ping_loop_calls_the_heartbeat():
+    async def run():
+        device = _make_device(name="AquaSky2.0_Test", product_id=328)
+        client = device._new_client(SimpleNamespace(address=device.mac, name="x", details={}))
+        assert client.heartbeat_callback == device._schedule_clock_resync
+        if client.connect_task:
+            client.connect_task.cancel()
+        calls = []
+        client.heartbeat_callback = lambda: (calls.append(1), setattr(client, "_stopping", True))
+        client._ensure_client = AsyncMock(return_value=None)
+        client._initialize_session = AsyncMock(return_value=True)
+        client._ping_interval = 0
+        client.ping_time = float("inf")
+        client.wake_read_uuid = None
+        await asyncio.wait_for(client._ping_loop(), 1)
+        assert calls == [1]
+
+    asyncio.run(run())
