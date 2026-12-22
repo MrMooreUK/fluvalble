@@ -33,6 +33,7 @@ from custom_components.fluvalble.core import (
     CONF_RESTORE_PREVIOUS_MODE,
     DEFAULT_RESTORE_PREVIOUS_MODE,
 )
+from custom_components.fluvalble.core.discovery import is_likely_fluval
 from custom_components.fluvalble.core.products import PRODUCTS
 
 
@@ -327,3 +328,39 @@ class TestValidateInput:
         ble_name = ""
         title = ble_name.strip() or f"Fluval {mac}"
         assert title == "Fluval AA:BB:CC:DD:EE:FF"
+
+
+_FEEDER = bytes(8) + b"\x01\xdc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "manufacturer_data,accepted",
+    [
+        ({65535: bytes(8) + b"\x02\x14"}, True),  # layout of the other current lights
+        ({0x1234: bytes(11) + b"\x02\x14"}, True),  # manufacturer block at raw offset 3, any company
+        ({65535: _FEEDER}, False),
+    ],
+)
+async def test_532_is_accepted_by_discovery_and_by_typed_address(manufacturer_data, accepted):
+    advertisement = SimpleNamespace(
+        local_name="",
+        service_uuids=["facebd00-0000-1000-8000-00805f9b34fb"],
+        service_data={},
+        manufacturer_data=manufacturer_data,
+    )
+    info = SimpleNamespace(name="", address="AA:BB:CC:DD:EE:FF", advertisement=advertisement)
+    assert is_likely_fluval("", advertisement) is accepted
+    flow = ConfigFlow()
+    flow.hass = MagicMock()
+    flow.async_set_unique_id = AsyncMock()
+    flow._abort_if_unique_id_configured = MagicMock()
+    flow._mac_already_configured = MagicMock(return_value=False)
+    flow.async_create_entry = MagicMock()
+    flow.async_show_form = MagicMock()
+    with patch("custom_components.fluvalble.config_flow.bluetooth.async_last_service_info", return_value=info):
+        await flow.async_step_manual({"mac": info.address})
+    if accepted:
+        assert flow.async_create_entry.call_args.kwargs["data"]["product_id"] == 532
+    else:
+        flow.async_create_entry.assert_not_called()
