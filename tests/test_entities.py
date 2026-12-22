@@ -988,6 +988,28 @@ def test_effect_start_remembers_the_mix_its_own_power_readback_reports():
     asyncio.run(scenario())
 
 
+def test_effect_started_from_automatic_keeps_the_manual_mix():
+    """A classic light reports the Manual channels in Manual mode only, and answers reads, not writes."""
+
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        del device._fresh_manual_bank
+        device.values.update(mode="automatic", **dict.fromkeys(device.numbers(), 0))
+
+        async def refresh(**_):
+            return device.decode_update_packet(_classic_manual_state(0, [20, 40, 60, 80]))
+
+        device.async_refresh_state = AsyncMock(side_effect=refresh)
+        assert await device.async_set_effect("Full moon")
+        device.async_refresh_state.assert_awaited_once()
+        await entity.async_turn_off()
+        packets.clear()
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+
+    asyncio.run(scenario())
+
+
 def test_all_zero_request_after_effect_off_forgets_the_mix():
     async def scenario():
         device, entity, packets, run = _classic_after_effect_off()

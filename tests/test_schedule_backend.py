@@ -663,7 +663,7 @@ def test_preview_ends_by_itself_with_the_natural_end_value(transport):
 
 
 @pytest.mark.parametrize("transport", ["facebd", "mqtt", "classic5"])
-def test_preview_is_stopped_before_any_other_command_and_ends_with_the_link(transport):
+def test_preview_is_stopped_before_any_other_command_and_outlives_a_lost_link(transport):
     async def run():
         device = _preview_device(transport)
         sent = device.client.sent
@@ -677,11 +677,16 @@ def test_preview_is_stopped_before_any_other_command_and_ends_with_the_link(tran
 
         await device.async_start_preview()
         await asyncio.sleep(0.05)
-        task = device._preview_task
         device.set_connected(False)
-        count = len(sent)
-        await asyncio.sleep(0.25)
-        assert not device.preview_running and task.done() and len(sent) == count
+        # The light may still be playing: only a stop it took ends that.
+        send, device.client.send_now = device.client.send_now, AsyncMock(return_value=False)
+        assert not await device.async_stop_preview()
+        device.client.send_now = send
+        sent.clear()
+        async with device.command_transaction():
+            sent.append(b"command")
+        assert await device.async_stop_preview()
+        assert sent == [stop, b"command"] and not device.preview_running
 
     asyncio.run(run())
 
@@ -736,11 +741,15 @@ def test_unload_stops_a_preview_that_is_still_starting(transport):
 def test_unload_does_not_wait_for_a_stuck_command():
     async def run():
         device = _preview_device("facebd")
+        await device.async_start_preview()
+        preview = device._preview_task
         timeout = asyncio.timeout
         async with device.command_transaction():
             with patch("custom_components.fluvalble.asyncio.timeout", lambda _: timeout(0.01)):
                 assert await asyncio.create_task(_unload(device))
         device.client.stop.assert_awaited_once()
+        await asyncio.gather(preview, return_exceptions=True)
+        assert preview.cancelled() and not device.preview_running
 
     asyncio.run(run())
 
@@ -1323,6 +1332,47 @@ def test_unchanged_invalid_times_do_not_block_a_colour_change():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_replacing_the_schedule_checks_times_the_light_already_holds(transport):
+    async def run():
+        device = _storing_device(transport)
+        lamp, dark = device.client, bytes(len(device.numbers()))
+        lamp.auto = bytes((7, 0, 8, 0)) + dark + bytes((7, 30, 8, 30)) + dark + bytes((0, 22, 0))
+        lamp.state.update(
+            {8: bytes((7, 0, 60)), 9: bytes((8, 30, 60))} if transport == "spp" else {114: [420, 480], 115: [450, 510]}
+        )
+        with pytest.raises(HomeAssistantError, match="touch or overlap"):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device, sunset="08:30"))
+        assert not lamp.sent
+        stored = editor_schedule(device.values["native_auto_schedule"])
+        assert stored["sunrise"] == {"hour": 7, "minute": 0, "ramp": 60}
+        assert stored["sunset"] == {"hour": 8, "minute": 30, "ramp": 60}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
+def test_a_manual_reply_without_schedules_names_the_mode_to_select(transport):
+    async def run():
+        device = _storing_device(transport, mode=0)
+        for key in (8, 9, 10, 11, 12, 13, 15) if transport == "spp" else (114, 115, 116, 117, 118, 120, 121, 122, 123):
+            del device.client.state[key]
+        for action, data, mode in (
+            ("set_native_auto_schedule", {"schedule": _auto(device)}, "Automatic"),
+            (
+                "set_native_pro_schedule",
+                {"points": _points(device, "06:00", "08:00", "12:00", "18:00")},
+                "Professional",
+            ),
+            ("set_native_effect_schedule", {"windows": [_THUNDER]}, "Automatic or Professional"),
+        ):
+            with pytest.raises(HomeAssistantError, match=f"Select {mode} mode"):
+                await _act(device, action, **data)
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
 def test_schedule_is_not_written_on_a_mode_that_was_not_just_read(transport):
     """The light was switched to Manual elsewhere and its reply misses the mode."""
@@ -1344,12 +1394,15 @@ def test_schedule_is_not_written_on_a_mode_that_was_not_just_read(transport):
 
 @pytest.mark.parametrize("transport", ["facebd", "mqtt"])
 @pytest.mark.parametrize("firmware", [None, 6])
-def test_effects_are_refused_when_the_number_of_windows_is_unclear(transport, firmware):
+@pytest.mark.parametrize("slot", [1, 6])
+def test_effects_are_refused_when_the_number_of_windows_is_unclear(transport, firmware, slot):
     async def run():
         device = _storing_device(transport, firmware=firmware)
         if firmware is None:
             del device.client.state[protocol.WIFI_FIRMWARE_VERSION_KEY]
-        device.client.state[123] = bytes((0x82, 8, 0, 9, 0, 3, 0x84, 10, 0, 11, 0, 3)).ljust(42, b"\0")
+        record = bytearray(42)
+        record[slot * 6 : slot * 6 + 6] = bytes((0x84, 10, 0, 11, 0, 3))
+        device.client.state[123] = bytes(record)
         with pytest.raises(HomeAssistantError, match="how many timed effects"):
             await _act(device, "set_native_effect_schedule", windows=[])
         assert not device.client.sent

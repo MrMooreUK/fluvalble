@@ -100,7 +100,7 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
     # A refused schedule leaves a running preview or transition alone.
     async with device.command_transaction(supersede_transition=False):
         check()
-        if not await device.async_refresh_state(schedule=key):
+        if not await device.async_refresh_state(schedule=key, modes=modes):
             raise ValueError("Unable to read the fixture before saving")
         if device.values.get("mode") not in modes:
             raise ValueError(f"Select {mode_name} mode on the light first")
@@ -137,7 +137,7 @@ async def async_save_schedule(device, kind, value, **options):
             )
         windows, limit = _normalize_effect_schedule(stored) or [], device.effect_window_limit()
         # The firmware decides how many windows are written; a wrong guess would drop some.
-        if transport == "facebd" and (device.firmware_version is None or len(windows) > limit):
+        if transport == "facebd" and (device.firmware_version is None or any(device.effect_record[limit * 6 :])):
             raise ValueError("The light did not report how many timed effects it stores. Reload and try again")
         return effect_schedule(
             value,
@@ -281,7 +281,12 @@ async def async_setup_editor(hass):
                 # Before the first read it is unknown whether the light has a night shutoff: do not refuse one.
                 stored = device.values.get(_SCHEDULES[kind][0]) or {"sleep_off": None}
                 value, _ = whole_schedule(
-                    kind, value, stored, transport=_transport(device), channel_count=len(device.numbers())
+                    kind,
+                    value,
+                    stored,
+                    transport=_transport(device),
+                    channel_count=len(device.numbers()),
+                    edit=True,
                 )
             return await async_store_schedule(hass.data[DOMAIN], device, kind, msg["name"], value)
 

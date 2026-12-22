@@ -32,16 +32,11 @@ async def async_manual_settings_storage(hass, entry):
         return lambda device: device.configure_manual_settings(None, None)
 
     def attach(device):
-        # One document for both kinds of bank, so neither save drops the other.
+        # One document for every bank, so no save drops another.
         data = dict(saved) if isinstance(saved, dict) else {}
 
         async def persist(levels):
-            data.update(
-                mac=device.mac,
-                product_id=device.product_id,
-                spectrum_profile=device.spectrum_profile(),
-                levels=[levels[channel] for channel in device.numbers()],
-            )
+            data.update(device.stored_bank(levels))
             # Debounced: rapid confirmed changes produce one disk write.
             store.async_delay_save(lambda: data, SAVE_DELAY)
 
@@ -49,7 +44,14 @@ async def async_manual_settings_storage(hass, entry):
             data["presets"] = presets
             store.async_delay_save(lambda: data, SAVE_DELAY)
 
+        def keep_effect_mix():
+            mix = device.effect_off_mix and device.stored_bank(device.effect_off_mix)
+            if mix != data.get("effect_mix"):
+                data["effect_mix"] = mix
+                store.async_delay_save(lambda: data, SAVE_DELAY)
+
         device.configure_manual_settings(saved, persist, persist_presets)
+        device.updates_component.append(keep_effect_mix)
 
     return attach
 

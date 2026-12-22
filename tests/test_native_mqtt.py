@@ -880,6 +880,7 @@ async def test_native_manual_preset_saves_and_recalls_over_mqtt(broker):
     )
     saved_mix = {"channel_1": 11, "channel_2": 22, "channel_3": 33, "channel_4": 44}
     d.configure_manual_settings(None, AsyncMock(), AsyncMock())
+    broker.state[protocol.WIFI_MANUAL_KEY] = 0
     try:
         assert await d.async_set_channels(saved_mix)
         assert await d.async_save_manual_preset(2)
@@ -940,7 +941,14 @@ async def test_native_clock_syncs_each_connection_and_after_offset_change(broker
 
         broker.async_publish.side_effect = split
         hours = 3
-        assert await writes() == (clock_then_offset, [180])
+        assert await writes() == ([[protocol.WIFI_CLOCK_MS_KEY]], [])
+        await asyncio.sleep(0.07)
+        await d._clock_resync_task
+        assert broker.state[protocol.WIFI_TZ_OFFSET_KEY] == 180
+        # Answered once; the next report of the key is left alone.
+        assert await writes() == ([], [])
+        await asyncio.sleep(0.07)
+        assert await writes() == ([], [])
     finally:
         await d.client.stop()
 
@@ -1035,3 +1043,57 @@ async def test_provisioning_does_not_accept_old_broker_notification(monkeypatch)
 @pytest.mark.parametrize("state", [{119: 1439}, {123: bytes((0x80, 20, 0, 20, 30, 1))}])
 def test_preview_and_timed_effect_keys_may_be_published(state):
     assert _valid_property_set(protocol.cbor_map(state))
+
+
+@pytest.mark.asyncio
+async def test_stop_preview_reaches_the_light_after_a_missed_reply(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    broker.state.update({103: 1, 119: 0})
+    answer = broker.async_publish.side_effect
+    try:
+        await d.async_start_preview()
+        broker.async_publish.side_effect = None
+        assert not await d.client.request_state()
+        assert not d.connected and d.preview_running
+        # Unreachable: the stop is reported as failed and stays due.
+        assert not await d.async_stop_preview()
+        assert not d.preview_running
+        broker.async_publish.side_effect = answer
+        assert await d.async_stop_preview()
+        assert broker.state[119] == 1439
+        broker.async_publish.reset_mock()
+        assert await d.async_stop_preview()
+        broker.async_publish.assert_not_awaited()
+    finally:
+        await d.client.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect", [1, None])
+async def test_native_preset_is_not_saved_from_an_effect_that_is_reported_late(broker, effect):
+    persist = AsyncMock()
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    d.configure_manual_settings(None, AsyncMock(), persist)
+
+    async def split(hass, topic, payload, **kwargs):
+        if "type:property_get" in payload:
+            d.client._message(SimpleNamespace(payload=report(STATE), retain=False))
+            if effect is not None:
+                later = SimpleNamespace(payload=report({protocol.WIFI_MANUAL_KEY: effect}), retain=False)
+                asyncio.get_running_loop().call_later(0.01, d.client._message, later)
+
+    broker.async_publish.side_effect = split
+    try:
+        assert not await d.async_save_manual_preset(2)
+        persist.assert_not_awaited()
+        assert not d.manual_preset_available(2)
+    finally:
+        await d.client.stop()

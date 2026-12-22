@@ -212,6 +212,8 @@ class Device:
         self.values["led_on_off"] = False
         self.values["effect"] = None
         self._effect_readback_revision = 0
+        # The last timed-effect record a FACEBD light reported, empty windows included.
+        self.effect_record = b""
         # Raw stored payload, validated lazily because the channel count of an
         # unidentified fixture can change after the first readback.
         self._stored_manual_settings: Any = None
@@ -239,6 +241,8 @@ class Device:
         self._clock_sync_started = False
         self._clock_sync_offset: timedelta | None = None
         self._clock_resync_task: asyncio.Task[None] | None = None
+        # The light has not reported the offset key that the app answers with the timezone.
+        self._offset_awaited = False
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
         self._queued_transactions = 0
@@ -358,7 +362,8 @@ class Device:
             self.cancel_channel_mode_restore()
             curve: tuple[tuple[int, tuple[int, ...]], ...] = ()
             if self._uses_wifi_protocol() or self._uses_spp_protocol():
-                if not await self._async_send_preview(self._preview_packet(0)):
+                self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(0))
+                if self._preview_stop_owed:  # it may still have reached the light
                     raise ValueError(self.command_error_message())
             else:
                 curve = await self._async_read_preview_curve(mode)
@@ -407,7 +412,7 @@ class Device:
                         frame.extend(level.to_bytes(2, "big"))
                     async with self.command_transaction(supersede_transition=False):
                         if not await self._async_send_preview(protocol.old_packet(frame)):
-                            self._preview_stop_owed = self.connected
+                            self._preview_stop_owed = True
                             return
                 elif isinstance(self.client, Client):
                     self.client.ping()
@@ -431,18 +436,18 @@ class Device:
         task = self._preview_task
         if task is asyncio.current_task() or (task is None and not self._preview_stop_owed):
             return True
+        self._preview_stop_owed = True
         self._drop_preview()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         return await self._async_send_preview_stop(DAY_MINUTES - 1)
 
     async def _async_send_preview_stop(self, position: int) -> bool:
-        self._preview_stop_owed = self.connected and not await self._async_send_preview(self._preview_packet(position))
+        self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(position))
         return not self._preview_stop_owed
 
     def _drop_preview(self) -> None:
         """End the preview task without sending anything."""
-        self._preview_stop_owed = False
         task = self._preview_task
         if task is not None and task is not asyncio.current_task():
             self._preview_task = None
@@ -476,7 +481,8 @@ class Device:
             self._channel_restore_mode = None
 
     async def async_cancel_channel_mode_restore(self) -> None:
-        """Cancel and finish a pending mode-restoration task during unload."""
+        """Cancel and finish pending background tasks during unload."""
+        self._drop_preview()
         if self._clock_resync_task is not None:
             self._clock_resync_task.cancel()
             await asyncio.gather(self._clock_resync_task, return_exceptions=True)
@@ -744,10 +750,10 @@ class Device:
             else:
                 self._schedule_reachability_refresh()
         else:
-            self._drop_preview()
             # Allow clock sync again on the next successful connect (#8).
             self._clock_synced = False
             self._clock_sync_started = False
+            self._offset_awaited = False
             self._schedule_reachability_refresh()
 
         for handler in self.updates_connect:
@@ -1237,7 +1243,7 @@ class Device:
 
     def _channels_after_effect(self) -> dict[str, int]:
         """Return the last known static channel mix for leaving an effect."""
-        targets = self._effect_restore_channels or self._channel_snapshot()
+        targets = self._effect_restore_channels or self.effect_off_mix or self._channel_snapshot()
         # The APK never invents a full-brightness neutral channel when no
         # static state exists. Preserve an exact known snapshot, or write the
         # exact all-zero manual state and let the normal power path switch off.
@@ -1320,11 +1326,13 @@ class Device:
             revisions = dict(self._control_readback_revision)
             effect_revision = self._effect_readback_revision
             if not await self._async_send_packet(packet):
-                if restore and self.values.get("effect"):
-                    self._effect_restore_channels = restore
+                self._keep_effect_mix(restore)
                 return False
             # Each command commits independently; later failure cannot undo it.
             if kind == "mode":
+                if not spp and not facebd and not self._fresh_manual_bank(revisions):
+                    # A classic light reports the user's mix in Manual mode only.
+                    await self.async_refresh_state(manual=True)
                 if self._control_readback_revision["mode"] == revisions["mode"]:
                     self.values["mode"] = "manual"
                 elif self.values.get("mode") != "manual":
@@ -1342,9 +1350,7 @@ class Device:
         unreported = self._effect_readback_revision == effect_revision
         if unreported:
             self.values["effect"] = effect
-            self.effect_off_mix = None
-        if restore and self.values.get("effect"):
-            self._effect_restore_channels = restore
+        self._keep_effect_mix(restore)
         if not unreported and self.values.get("effect") != effect:
             self._set_diagnostic_error("effect_unconfirmed", "Fixture readback did not confirm the requested effect")
             return False
@@ -1352,6 +1358,14 @@ class Device:
         for handler in self.updates_component:
             handler()
         return True
+
+    def _keep_effect_mix(self, mix: dict[str, int] | None) -> None:
+        """Remember the user's mix while an effect runs over it."""
+        if mix and self.values.get("effect"):
+            self._effect_restore_channels = mix
+            if self.supports_classic_effects():
+                # Off clears a classic light's own bank, so this one outlives Off and a restart.
+                self.effect_off_mix = mix
 
     @serialized_device_command
     async def async_stop_effect(self) -> bool:
@@ -1685,6 +1699,17 @@ class Device:
         self._stored_manual_settings = saved
         presets = saved.get("presets") if isinstance(saved, dict) else None
         self._manual_presets = dict(presets) if isinstance(presets, dict) else {}
+        if isinstance(saved, dict) and (mix := self._valid_bank(saved.get("effect_mix"))):
+            self.effect_off_mix = mix
+
+    def stored_bank(self, levels: dict[str, int]) -> dict[str, Any]:
+        """Return levels in the form _valid_bank reads back."""
+        return {
+            "mac": self.mac,
+            "product_id": self.product_id,
+            "spectrum_profile": self.spectrum_profile(),
+            "levels": [levels[channel] for channel in self.numbers()],
+        }
 
     def _current_manual_bank(self) -> tuple[dict[str, int], tuple[Any, ...]] | None:
         """Return the saved bank and identity only if it fits the fixture as identified now."""
@@ -1994,7 +2019,6 @@ class Device:
             revisions = dict(self._control_readback_revision)
             effect_cleared = await self._async_send_packet(protocol.old_all_zone_packet([0] * len(self.numbers())))
             if effect_cleared:
-                self.effect_off_mix = self._effect_restore_channels
                 for channel in self.numbers():
                     if self._control_readback_revision[channel] == revisions[channel]:
                         self.values[channel] = 0
@@ -2022,6 +2046,7 @@ class Device:
             attr == "led_on_off"
             and value
             and self.effect_off_mix
+            and not self.values.get("effect")
             and self.values.get("mode") == "manual"
             and not any(self._channel_values())
         ):
@@ -2211,8 +2236,7 @@ class Device:
                 "manual_presets_unreadable", "The saved presets could not be read. Restart Home Assistant and try again"
             )
             return False
-        revisions = dict(self._control_readback_revision)
-        fresh = await self.async_refresh_state(manual=True) and self._fresh_manual_bank(revisions)
+        fresh = await self.async_refresh_state(manual=True, effect=bool(self.effect_list()))
         # During an effect the channel values are not the user's mix, and the
         # pre-effect mix is unknown after a restart, so refuse rather than guess.
         if self.values.get("effect"):
@@ -2223,12 +2247,7 @@ class Device:
         if not fresh:
             self._set_diagnostic_error("manual_channels_unavailable", "Unable to read current Manual channels")
             return False
-        self._manual_presets[str(slot)] = {
-            "mac": self.mac,
-            "product_id": self.product_id,
-            "spectrum_profile": self.spectrum_profile(),
-            "levels": self._channel_values(),
-        }
+        self._manual_presets[str(slot)] = self.stored_bank(self._channel_snapshot())
         await self._manual_presets_save(dict(self._manual_presets))
         self.diagnostics.update({"status": "manual_preset_saved", "manual_preset_slot": slot, "last_error": None})
         for handler in self.updates_component:
@@ -2319,10 +2338,10 @@ class Device:
         """The lamp keeps local time, so a summer/winter change makes it wrong."""
         return self._clock_synced and self._clock_sync_offset not in (None, self._local_now().utcoffset())
 
-    def _schedule_clock_resync(self) -> None:
+    def _schedule_clock_resync(self, *, offset_reported: bool = False) -> None:
         """Called from periodic paths of a live link; never opens a connection."""
         task = self._clock_resync_task
-        if self.connected and self._clock_resync_due() and (task is None or task.done()):
+        if self.connected and (offset_reported or self._clock_resync_due()) and (task is None or task.done()):
             self._clock_resync_task = asyncio.create_task(self._async_resync_clock())
 
     async def _async_resync_clock(self) -> None:
@@ -2330,6 +2349,8 @@ class Device:
         async with self.command_transaction(supersede_transition=False):
             if self.connected and self._clock_resync_due():
                 await self._async_sync_clock_now(force=True)
+            elif self.connected and self._offset_awaited:
+                await self._async_send_offset()
 
     async def _async_sync_clock_now(self, *, force: bool) -> bool:
         """Sync inside an active command transaction."""
@@ -2358,11 +2379,6 @@ class Device:
                 if self.conn_info.get("transport") == "local_mqtt":
                     if not await self.client.request_state():
                         return False
-                    # A split reply can bring the offset key after the first map.
-                    for _ in range(10):
-                        if protocol.WIFI_TZ_OFFSET_KEY in self.client.observed_state:
-                            break
-                        await asyncio.sleep(0.1)
                 else:
                     await self.client.request_state()
             except (TimeoutError, BleakError) as err:
@@ -2382,11 +2398,20 @@ class Device:
             packet = protocol.old_clock_packet(self._local_now())
         return await self._async_send_packet(packet, verify=False)
 
+    async def _async_send_offset(self) -> bool:
+        self._offset_awaited = not await self._async_send_packet(
+            protocol.wifi_timezone_packet(self._local_now()), verify=False
+        )
+        if self._offset_awaited:
+            self._set_diagnostic_error("clock_sync_failed", "Unable to sync lamp timezone")
+        return not self._offset_awaited
+
     async def _async_finish_clock_sync(self, state: dict[int, object]) -> bool:
         """Apply the APK's FACEBD timezone follow-up and record completion."""
-        if self._uses_wifi_protocol() and protocol.WIFI_TZ_OFFSET_KEY in state:
-            if not await self._async_send_packet(protocol.wifi_timezone_packet(self._local_now()), verify=False):
-                self._set_diagnostic_error("clock_sync_failed", "Unable to sync lamp timezone")
+        if self._uses_wifi_protocol():
+            # A split reply can bring the offset key later; _decode_wifi_update then sends the timezone.
+            self._offset_awaited = protocol.WIFI_TZ_OFFSET_KEY not in state
+            if not self._offset_awaited and not await self._async_send_offset():
                 return False
 
         self._clock_synced = True
@@ -2549,13 +2574,26 @@ class Device:
         expected = {key: value for key, value in decoded.items() if key in supported_keys}
         return expected or None
 
-    async def async_refresh_state(self, *, schedule: str | None = None, manual: bool = False) -> bool:
-        """Resolve the controller and request its current state."""
+    async def async_refresh_state(
+        self,
+        *,
+        schedule: str | None = None,
+        modes: tuple[str, ...] = (),
+        manual: bool = False,
+        effect: bool = False,
+    ) -> bool:
+        """Resolve the controller and request its current state.
+
+        With modes, a light in any other mode answers without its schedule. manual waits for
+        the mode and every channel, effect also for the effect status.
+        """
         # Reading must not stop a preview.
         async with self.command_transaction(stop_preview=False):
-            return await self._async_refresh_state(schedule=schedule, manual=manual)
+            return await self._async_refresh_state(schedule, modes, manual, effect)
 
-    async def _async_refresh_state(self, *, schedule: str | None, manual: bool) -> bool:
+    async def _async_refresh_state(
+        self, schedule: str | None, modes: tuple[str, ...], manual: bool, effect: bool
+    ) -> bool:
         if not await self._async_ensure_client() or self.client is None:
             return False
         client = self.client
@@ -2565,17 +2603,24 @@ class Device:
 
         schedule_revisions = dict(self._schedule_revisions)
         revisions = dict(self._control_readback_revision)
+        effect_revision = self._effect_readback_revision
         try:
             if manual:
-                return bool(
-                    await client.request_state(state_validator=lambda _state: self._fresh_manual_bank(revisions))
-                )
+
+                def manual_read(_state: dict[int, object]) -> bool:
+                    return self._fresh_manual_bank(revisions) and (
+                        not effect or self._effect_readback_revision > effect_revision
+                    )
+
+                return bool(await client.request_state(state_validator=manual_read))
             if schedule:
 
                 def schedule_read(state: dict[int, object]) -> bool:
                     # Callers decide on the mode, so it must be as fresh as the schedule.
                     if self._control_readback_revision["mode"] <= revisions["mode"]:
                         return False
+                    if modes and self.values.get("mode") not in modes:
+                        return True
                     target: str | None = schedule
                     # A classic light reports only its active mode, together with the timed effect.
                     active = schedule == "active" or not client.raw_facebd
@@ -2945,6 +2990,9 @@ class Device:
         if protocol.WIFI_FIRMWARE_VERSION_KEY in data:
             updated = self._store_firmware_version(data[protocol.WIFI_FIRMWARE_VERSION_KEY]) or updated
 
+        if self._offset_awaited and protocol.WIFI_TZ_OFFSET_KEY in data:
+            self._schedule_clock_resync(offset_reported=True)
+
         if protocol.WIFI_MODE_KEY in data:
             mode = data[protocol.WIFI_MODE_KEY]
             if not isinstance(mode, bool) and isinstance(mode, int) and 0 <= mode < len(MODES):
@@ -3011,6 +3059,8 @@ class Device:
                 )
                 or updated
             )
+            if isinstance(record := data.get(protocol.WIFI_SCHEDULED_EFFECT_KEY), bytes):
+                self.effect_record = record
             updated = (
                 self._record_native_effect_schedule_readback(
                     protocol_name="facebd",

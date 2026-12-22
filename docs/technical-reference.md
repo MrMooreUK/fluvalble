@@ -60,7 +60,9 @@ former `plant_pro_spp` flag remains as a compatibility alias.
 
 Classic/OLD controllers accept 4–10 Professional schedule points. FACEBD and
 FFF0/SPP controllers accept 4–12 points. Readback uses the detected product's
-APK-defined channel order and width.
+APK-defined channel order and width. Known limit: a stored Professional schedule
+with fewer than four points is not read, so it cannot be replaced from Home
+Assistant either. FluvalConnect does read one.
 
 Auto schedules preserve FluvalConnect's midnight wrapping for sunrise and
 sunset ramps. Four-channel product profiles read exactly four day
@@ -85,8 +87,9 @@ A timed-effect window is six bytes: flags (bit 0 Sunday to bit 6 Saturday, bit 7
 enabled), start hour and minute, end hour and minute, effect ID. Unused windows
 are zero. Every write needs a fresh read before it and a matching read after it.
 On FACEBD and FFF0/SPP, the Auto action sends every key; an edit in the card sends
-only the keys whose value changes. A light that does not report its mode, or a
-FACEBD light that does not report its firmware (timed effects), is not written.
+only the keys whose value changes. A light that does not report its mode is not written.
+Timed effects are also not written on a FACEBD light that does not report its
+firmware, or that holds more windows than its reported firmware stores.
 
 The card's presets are the app's factory schedules for the light's spectrum
 profile. Schedules kept with **Save as…** are in Home Assistant's storage file
@@ -95,7 +98,8 @@ profile. Schedules kept with **Save as…** are in Home Assistant's storage file
 Preview is experimental and comes from the app's code only. FACEBD gets CBOR
 `{119: 0}` and FFF0/SPP `{51: 0}` once, then `1439` to stop or `1440` at the
 natural end. Classic controllers get `68 0B` with 16-bit levels in tenths of a
-percent about every 100 ms, then `68 0C`.
+percent about every 100 ms, then `68 0C`. A lost connection does not end a preview.
+A stop that did not reach the light is reported and sent again before the next command.
 
 FACEBD daylight-saving state is reported through CBOR key `99`. Clock
 synchronization sends the Home Assistant host's UTC offset and Unix time using

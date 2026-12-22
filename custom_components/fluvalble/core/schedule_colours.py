@@ -68,7 +68,7 @@ def whole_schedule(
             raise ValueError("Provide sunrise, sunset, sleep, and day and night levels")
         original = editor_schedule(stored) or {}
         # Times the light already holds may break a limit; its colours stay editable.
-        if any(edited[name] != original.get(name) for name in ("sunrise", "sunset", "sleep")):
+        if not edit or any(edited[name] != original.get(name) for name in ("sunrise", "sunset", "sleep")):
             _check_auto_times(edited)
         _check_levels(edited["day_levels"], channel_count)
         _check_levels(edited["night_levels"], channel_count)

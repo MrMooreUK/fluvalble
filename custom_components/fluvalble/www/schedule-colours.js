@@ -171,9 +171,11 @@ class FluvalScheduleColours extends HTMLElement {
     this.button(actions,'Save as…',async()=>{
       if(!this.timesComplete())return;
       const name=window.prompt('Name for this schedule',saved?loaded:'')?.trim();if(!name)return;
+      const generation=this.loadGeneration;
       // Another browser may have saved this name since the card loaded.
       await this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry},10000),data=>{this.library=data.library;});
-      if(!this.message&&(!Object.hasOwn(this.library.saved[kind],name)||window.confirm('Replace the saved schedule “'+name+'”?')))this.store(name,draft);
+      // The card may show another light by now.
+      if(generation===this.loadGeneration&&!this.message&&(!Object.hasOwn(this.library.saved[kind],name)||window.confirm('Replace the saved schedule “'+name+'”?')))this.store(name,draft);
     });
     this.button(actions,'Delete saved',()=>{if(window.confirm('Delete the saved schedule “'+loaded+'”? The light keeps its schedule.'))this.store(loaded,null);},!saved);
   }

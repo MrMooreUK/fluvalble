@@ -36,7 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   could not be read at start; the light itself still loads.
 - Read local MQTT schedules that arrive in several messages.
 - First-generation lights keep your colour mix through an Off during an effect,
-  instead of coming back at 100 % neutral.
+  instead of coming back at 100 % neutral. This also works when Home Assistant
+  restarts in between, or when the effect was started from Automatic.
 - Serialize BLE disconnect and reconnect. On classic fixtures, skip the
   initial readback for plain power-on only when a nonzero Manual bank or
   scheduled mode is already confirmed.
