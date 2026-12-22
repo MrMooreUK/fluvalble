@@ -12,7 +12,7 @@ layout, spectrum profile, neutral emitter, manual-preset support, and native
 effect catalogue. Bluetooth names are display data, not capability evidence.
 The following table is the integration's complete APK-recognized light matrix.
 
-| APK family | Product IDs | Spectrum profile | Channels | Neutral | Effects | P1-P4 | APK controller path |
+| APK family | Product IDs | Spectrum profile | Channels | Neutral | Effects | Presets in the lamp | APK controller path |
 |---|---|---|---:|---:|---:|---:|---|
 | Current Reef-type | 385, 546, 547 | `reef_current` | 5 | 5 | 4 | 0 | FFF0/SPP |
 | Current Plant | 386, 545, 548, 563 | `plant_current` | 5 | 4 | 4 | 0 | FFF0/SPP |
@@ -84,7 +84,9 @@ Writing whole schedules is experimental and comes from the app's code only.
 A timed-effect window is six bytes: flags (bit 0 Sunday to bit 6 Saturday, bit 7
 enabled), start hour and minute, end hour and minute, effect ID. Unused windows
 are zero. Every write needs a fresh read before it and a matching read after it.
-For Auto, FACEBD and FFF0/SPP get only the keys whose value changes.
+On FACEBD and FFF0/SPP, the Auto action sends every key; an edit in the card sends
+only the keys whose value changes. A light that does not report its mode, or a
+FACEBD light that does not report its firmware (timed effects), is not written.
 
 The card's presets are the app's factory schedules for the light's spectrum
 profile. Schedules kept with **Save as…** are in Home Assistant's storage file

@@ -3,9 +3,10 @@
 import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
@@ -280,17 +281,27 @@ def test_transition_remembers_only_confirmed_final_bank(fail_final):
     asyncio.run(run())
 
 
-def test_storage_load_failure_does_not_prevent_integration_setup():
+@pytest.mark.parametrize("error", [OSError, HomeAssistantError])
+def test_storage_load_failure_does_not_prevent_integration_setup(error):
     from custom_components.fluvalble.manual_settings import async_manual_settings_storage
 
     async def run():
-        store = SimpleNamespace(async_load=AsyncMock(side_effect=OSError("unreadable")), async_save=AsyncMock())
+        store = SimpleNamespace(async_load=AsyncMock(side_effect=error("unreadable")), async_delay_save=MagicMock())
         with patch("custom_components.fluvalble.manual_settings.Store", return_value=store):
             attach = await async_manual_settings_storage(None, SimpleNamespace(entry_id="one"))
         device = make_device()
         attach(device)
         assert not device.has_last_manual_settings()
         device._async_prepare_command.assert_not_awaited()
+
+        # Saving would replace the banks that could not be read.
+        report(device, "spp", [35] * 5)
+        _manual_report_on_refresh(device, "spp")
+        device._async_send_packet = AsyncMock(return_value=True)
+        assert await device.async_set_channels(dict(zip(device.numbers(), [35] * 5)), force=True)
+        assert not await device.async_save_manual_preset(2)
+        assert "could not be read" in device.diagnostics["last_error"]
+        store.async_delay_save.assert_not_called()
 
     asyncio.run(run())
 
@@ -663,6 +674,8 @@ def test_save_change_recall_manual_preset_sends_saved_channels(product, transpor
             device.values["native_manual_presets"] = [[0] * count] * 4
         _manual_report_on_refresh(device, transport)
         device._async_send_packet = AsyncMock(return_value=True)
+        if transport != "classic":
+            device.configure_manual_settings(None, AsyncMock(), AsyncMock())
 
         assert await device.async_save_manual_preset(2)
         # Only classic lamps have preset memory to write.

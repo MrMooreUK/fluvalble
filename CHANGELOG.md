@@ -32,6 +32,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   late.
 - Sync the clock and UTC offset on each local MQTT connection, and again on a
   live connection after a summer/winter time change.
+- Manual presets and the last Manual bank are no longer overwritten when their file
+  could not be read at start; the light itself still loads.
+- Read local MQTT schedules that arrive in several messages.
 - First-generation lights keep your colour mix through an Off during an effect,
   instead of coming back at 100 % neutral.
 - Serialize BLE disconnect and reconnect. On classic fixtures, skip the

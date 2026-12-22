@@ -259,6 +259,10 @@ CHANNEL_SERVICE_SCHEMA = vol.Schema(
 )
 
 PREVIEW_SERVICE_SCHEMA = vol.Schema(SERVICE_TARGET_FIELDS)
+# The card names the schedule it shows; without it the light plays its current mode.
+START_PREVIEW_SERVICE_SCHEMA = vol.Schema(
+    {**SERVICE_TARGET_FIELDS, vol.Optional("mode"): vol.In(["automatic", "professional"])}
+)
 
 # Shapes only: core/schedule_colours.py checks the values, for these actions and the card alike.
 _CHANNEL_LEVELS: dict[Any, Any] = {
@@ -739,7 +743,7 @@ def _register_services(hass: HomeAssistant) -> None:
             }:
                 continue
             device = _runtime_device(entry_data)
-            if device is None:
+            if device is None or getattr(entry_data, "unloading", False):
                 continue
             if device_entry_ids is not None and candidate_entry_id not in device_entry_ids:
                 continue
@@ -790,7 +794,7 @@ def _register_services(hass: HomeAssistant) -> None:
     async def async_preview_native_schedule(call: ServiceCall) -> None:
         device = get_device(call)
         try:
-            await device.async_start_preview()
+            await device.async_start_preview(call.data.get("mode"))
         except ValueError as err:
             raise _command_error(str(err)) from err
 
@@ -803,8 +807,13 @@ def _register_services(hass: HomeAssistant) -> None:
         from .schedule_editor import async_save_schedule
 
         device = get_device(call)
+
+        def check() -> None:
+            if get_device(call) is not device:
+                raise _action_error("light_unavailable")
+
         try:
-            await async_save_schedule(device, kind, value)
+            await async_save_schedule(device, kind, value, check=check)
         except ValueError as err:
             raise _command_error(str(err)) from err
 
@@ -828,11 +837,11 @@ def _register_services(hass: HomeAssistant) -> None:
         (SERVICE_SET_NATIVE_EFFECT_SCHEDULE, async_set_native_effect_schedule, EFFECT_SCHEDULE_SERVICE_SCHEMA),
     ):
         async_register_admin_service(hass, DOMAIN, service, handler, schema)
-    for service, handler in (
-        (SERVICE_PREVIEW_NATIVE_SCHEDULE, async_preview_native_schedule),
-        (SERVICE_STOP_PREVIEW, async_stop_preview),
+    for service, handler, schema in (
+        (SERVICE_PREVIEW_NATIVE_SCHEDULE, async_preview_native_schedule, START_PREVIEW_SERVICE_SCHEMA),
+        (SERVICE_STOP_PREVIEW, async_stop_preview, PREVIEW_SERVICE_SCHEMA),
     ):
-        hass.services.async_register(DOMAIN, service, handler, schema=PREVIEW_SERVICE_SCHEMA)
+        hass.services.async_register(DOMAIN, service, handler, schema=schema)
     hass.services.async_register(
         DOMAIN,
         SERVICE_SET_CHANNELS,

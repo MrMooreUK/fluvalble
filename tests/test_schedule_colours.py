@@ -388,11 +388,12 @@ def test_editor_time_save_requires_exact_hardware_readback(confirmed):
     expected = replace_schedule_colours(original, channel_count=4, levels=[50] * 4, target="day", times=times)
 
     @asynccontextmanager
-    async def transaction():
+    async def transaction(**_):
         yield
 
     device = SimpleNamespace(
         command_transaction=transaction,
+        async_supersede=AsyncMock(return_value=True),
         numbers=lambda: range(4),
         _uses_wifi_protocol=lambda: True,
         _uses_spp_protocol=lambda: False,
@@ -488,7 +489,7 @@ def _save_device(*, values, refresh_results=(True, True), send_result=True, erro
     """Build a fake fixture whose refresh calls return the given results in order."""
 
     @asynccontextmanager
-    async def transaction():
+    async def transaction(**_):
         yield
 
     results = iter(refresh_results)
@@ -498,6 +499,7 @@ def _save_device(*, values, refresh_results=(True, True), send_result=True, erro
 
     return SimpleNamespace(
         command_transaction=transaction,
+        async_supersede=AsyncMock(return_value=True),
         numbers=lambda: range(4),
         _uses_wifi_protocol=lambda: True,
         _uses_spp_protocol=lambda: False,

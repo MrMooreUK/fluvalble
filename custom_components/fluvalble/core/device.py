@@ -260,6 +260,8 @@ class Device:
         self._channel_restore_mode: str | None = None
         self._channel_restore_task: asyncio.Task[None] | None = None
         self._preview_task: asyncio.Task[None] | None = None
+        # The light did not take the last stop; the next command sends it again.
+        self._preview_stop_owed = False
         self._reachability_unsub: Callable[[], None] | None = None
         self._advertisement_time: float | None = None
 
@@ -338,14 +340,21 @@ class Device:
         """Return true while the lamp is being shown its programmed day."""
         return self._preview_task is not None
 
-    async def async_start_preview(self) -> None:
-        """Show the programmed day in about 43 s; raise ValueError when refused."""
+    async def async_start_preview(self, expected_mode: str | None = None) -> None:
+        """Show the programmed day in about 43 s; raise ValueError when refused.
+
+        The light only plays the schedule of its current mode; expected_mode refuses any other.
+        """
         async with self.command_transaction():
             if not await self._async_prepare_command(refresh_state=True) or self.client is None:
                 raise ValueError(self.command_error_message())
             mode = self.values.get("mode")
             if mode not in ("automatic", "professional"):
                 raise ValueError("Select Automatic or Professional mode on the light before previewing")
+            if expected_mode not in (None, mode):
+                raise ValueError(
+                    f"Select {expected_mode.capitalize()} mode on the light before previewing this schedule"
+                )
             self.cancel_channel_mode_restore()
             curve: tuple[tuple[int, tuple[int, ...]], ...] = ()
             if self._uses_wifi_protocol() or self._uses_spp_protocol():
@@ -363,7 +372,7 @@ class Device:
     async def _async_read_preview_curve(self, mode: str) -> tuple[tuple[int, tuple[int, ...]], ...]:
         """Classic lamps only take levels, so read their schedule first."""
         key = "native_auto_schedule" if mode == "automatic" else "native_pro_schedule"
-        if await self.async_refresh_state(schedule=key):
+        if await self.async_refresh_state(schedule=key) and self.values.get("mode") == mode:
             schedule = editor_schedule(self.values.get(key))
             points = self._classic_auto_schedule_points(schedule) if mode == "automatic" else schedule or []
             curve = tuple((p["minute"], tuple(p[channel] for channel in self.numbers())) for p in points)
@@ -398,30 +407,42 @@ class Device:
                         frame.extend(level.to_bytes(2, "big"))
                     async with self.command_transaction(supersede_transition=False):
                         if not await self._async_send_preview(protocol.old_packet(frame)):
+                            self._preview_stop_owed = self.connected
                             return
                 elif isinstance(self.client, Client):
                     self.client.ping()
                 await asyncio.sleep(PREVIEW_TICK_SECONDS)
             async with self.command_transaction(supersede_transition=False):
                 self._preview_task = None
-                await self._async_send_preview(self._preview_packet(DAY_MINUTES))
+                await self._async_send_preview_stop(DAY_MINUTES)
         finally:
             if self._preview_task is task:
                 self._preview_task = None
                 async with self.command_transaction(supersede_transition=False):
                     pass  # releases an on-demand link after a failed frame
 
+    async def async_supersede(self) -> bool:
+        """End a running transition and preview, inside a transaction; false if the lamp did not take the stop."""
+        self._command_generation += 1
+        return await self._async_end_preview()
+
     async def _async_end_preview(self) -> bool:
         """Cancel the preview and tell the lamp, inside an active transaction."""
         task = self._preview_task
-        if task is None or task is asyncio.current_task():
+        if task is asyncio.current_task() or (task is None and not self._preview_stop_owed):
             return True
         self._drop_preview()
-        await asyncio.gather(task, return_exceptions=True)
-        return not self.connected or await self._async_send_preview(self._preview_packet(DAY_MINUTES - 1))
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        return await self._async_send_preview_stop(DAY_MINUTES - 1)
+
+    async def _async_send_preview_stop(self, position: int) -> bool:
+        self._preview_stop_owed = self.connected and not await self._async_send_preview(self._preview_packet(position))
+        return not self._preview_stop_owed
 
     def _drop_preview(self) -> None:
         """End the preview task without sending anything."""
+        self._preview_stop_owed = False
         task = self._preview_task
         if task is not None and task is not asyncio.current_task():
             self._preview_task = None
@@ -2185,6 +2206,11 @@ class Device:
 
     async def _async_store_manual_preset(self, slot: int) -> bool:
         """Keep a current light's P1-P4 bank in HA storage, from a fresh Manual report."""
+        if self._manual_presets_save is None:
+            self._set_diagnostic_error(
+                "manual_presets_unreadable", "The saved presets could not be read. Restart Home Assistant and try again"
+            )
+            return False
         revisions = dict(self._control_readback_revision)
         fresh = await self.async_refresh_state(manual=True) and self._fresh_manual_bank(revisions)
         # During an effect the channel values are not the user's mix, and the
@@ -2203,8 +2229,7 @@ class Device:
             "spectrum_profile": self.spectrum_profile(),
             "levels": self._channel_values(),
         }
-        if self._manual_presets_save is not None:
-            await self._manual_presets_save(dict(self._manual_presets))
+        await self._manual_presets_save(dict(self._manual_presets))
         self.diagnostics.update({"status": "manual_preset_saved", "manual_preset_slot": slot, "last_error": None})
         for handler in self.updates_component:
             handler()
@@ -2330,8 +2355,16 @@ class Device:
 
             try:
                 # A failed MQTT read ends that connection; the next one syncs again.
-                if not await self.client.request_state() and self.conn_info.get("transport") == "local_mqtt":
-                    return False
+                if self.conn_info.get("transport") == "local_mqtt":
+                    if not await self.client.request_state():
+                        return False
+                    # A split reply can bring the offset key after the first map.
+                    for _ in range(10):
+                        if protocol.WIFI_TZ_OFFSET_KEY in self.client.observed_state:
+                            break
+                        await asyncio.sleep(0.1)
+                else:
+                    await self.client.request_state()
             except (TimeoutError, BleakError) as err:
                 _LOGGER.debug("Unable to read Fluval state during clock sync", exc_info=err)
 
@@ -2540,12 +2573,13 @@ class Device:
             if schedule:
 
                 def schedule_read(state: dict[int, object]) -> bool:
+                    # Callers decide on the mode, so it must be as fresh as the schedule.
+                    if self._control_readback_revision["mode"] <= revisions["mode"]:
+                        return False
                     target: str | None = schedule
                     # A classic light reports only its active mode, together with the timed effect.
                     active = schedule == "active" or not client.raw_facebd
                     if active:
-                        if self._control_readback_revision["mode"] <= revisions["mode"]:
-                            return False
                         target = {
                             "automatic": "native_auto_schedule",
                             "professional": "native_pro_schedule",

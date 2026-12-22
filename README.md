@@ -306,7 +306,8 @@ the light's family, or with a schedule you kept with **Save as…**. Those are
 stored in Home Assistant, not on the light, and are offered for every light of
 the same product. The light changes only when you press **Save changes**.
 **Preview on light** runs through the schedule stored on the light, not through
-unsaved edits; see [Preview](#preview-experimental).
+unsaved edits. The light must be in the mode of the tab you are on; see
+[Preview](#preview-experimental).
 
 Saving requires a Home Assistant administrator. Drafts are never written
 automatically. Adding or deleting timepoints, switching the night shutoff on or

@@ -885,16 +885,14 @@ def test_auto_schedule_action_writes_the_whole_schedule(transport):
         classic = bytes((0x68, 0x07, 7, 0, 8, 0)) + day + bytes((19, 0, 20, 0)) + night
         expected = {
             "classic": [protocol.old_packet(classic + block) for block in (b"\0\x16\0", b"\1\x17\0", b"\0\x17\0")],
-            # Current lights get only what changes; the night shutoff was off already.
+            # Every field each time, as when the app applies a stored schedule.
             "facebd": [
-                protocol.cbor_map({114: [420, 480], 115: [1140, 1200], 117: day, 118: night}),
-                protocol.cbor_map({116: 1380}),
-                protocol.cbor_map({116: 0xFFFF}),
+                protocol.cbor_map({114: [420, 480], 115: [1140, 1200], 116: sleep, 117: day, 118: night})
+                for sleep in (0xFFFF, 1380, 0xFFFF)
             ],
             "spp": [
-                protocol.spp_command({8: b"\7\0\x3c", 9: b"\x14\0\x3c", 11: day, 12: night}),
-                protocol.spp_command({10: b"\x17\0"}),
-                protocol.spp_command({10: b"\xff\xff"}),
+                protocol.spp_command({8: b"\7\0\x3c", 9: b"\x14\0\x3c", 10: sleep, 11: day, 12: night})
+                for sleep in (b"\xff\xff", b"\x17\0", b"\xff\xff")
             ],
         }
         expected["mqtt"] = expected["facebd"]
@@ -1317,9 +1315,132 @@ def test_unchanged_invalid_times_do_not_block_a_colour_change():
         stored = editor_schedule(device.values["native_auto_schedule"])
         lamp = device.client
         with patch("custom_components.fluvalble.schedule_editor.asyncio.sleep", AsyncMock()):
-            await async_save_schedule(device, "auto", {**stored, "day_levels": [1, 2, 3, 4]})
+            await async_save_schedule(device, "auto", {**stored, "day_levels": [1, 2, 3, 4]}, baseline=stored)
             assert lamp.sent == [protocol.cbor_map({117: bytes((1, 2, 3, 4))})]
             with pytest.raises(ValueError, match="touch or overlap"):
                 await async_save_schedule(device, "auto", {**stored, "sleep": {"hour": 23, "minute": 0}})
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
+def test_schedule_is_not_written_on_a_mode_that_was_not_just_read(transport):
+    """The light was switched to Manual elsewhere and its reply misses the mode."""
+
+    async def run():
+        device = _storing_device(transport)
+        await device.async_refresh_state(schedule="active")
+        del device.client.state[protocol.SPP_MODE_KEY if transport == "spp" else protocol.WIFI_MODE_KEY]
+        for action, data in (
+            ("set_native_effect_schedule", {"windows": [_THUNDER]}),
+            ("set_native_auto_schedule", {"schedule": _auto(device)}),
+        ):
+            with pytest.raises(HomeAssistantError, match="Unable to read the fixture"):
+                await _act(device, action, **data)
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt"])
+@pytest.mark.parametrize("firmware", [None, 6])
+def test_effects_are_refused_when_the_number_of_windows_is_unclear(transport, firmware):
+    async def run():
+        device = _storing_device(transport, firmware=firmware)
+        if firmware is None:
+            del device.client.state[protocol.WIFI_FIRMWARE_VERSION_KEY]
+        device.client.state[123] = bytes((0x82, 8, 0, 9, 0, 3, 0x84, 10, 0, 11, 0, 3)).ljust(42, b"\0")
+        with pytest.raises(HomeAssistantError, match="how many timed effects"):
+            await _act(device, "set_native_effect_schedule", windows=[])
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_a_refused_schedule_leaves_the_preview_running(transport):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_start_preview("automatic")
+        generation = device._command_generation
+        await asyncio.sleep(0)
+        device.client.sent.clear()
+        for action, data in (
+            ("set_native_effect_schedule", {"windows": [{**_THUNDER, "effect": "Bad"}]}),
+            ("set_native_auto_schedule", {"schedule": _auto(device, sunrise="19:00")}),
+            ("set_native_pro_schedule", {"points": _points(device, "06:00", "08:00", "12:00", "18:00")}),
+        ):
+            with pytest.raises(HomeAssistantError):
+                await _act(device, action, **data)
+        assert device.preview_running and not device.client.sent and device._command_generation == generation
+        await device.async_stop_preview()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "classic4"])
+def test_a_preview_stop_the_light_refused_is_sent_again(transport):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_start_preview()
+        send, device.client.send_now = device.client.send_now, AsyncMock(return_value=False)
+        assert not await device.async_stop_preview()
+        with pytest.raises(HomeAssistantError, match="did not stop its preview"):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        device.client.send_now = send
+        device.client.sent.clear()
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        assert await device.async_stop_preview()
+        assert await device.async_stop_preview()
+        assert device.client.sent == [stop]
+
+    asyncio.run(run())
+
+
+def test_classic_preview_does_not_play_a_schedule_of_the_mode_before():
+    async def run():
+        device = _storing_device("classic4")
+        read = device.client.request_state
+
+        async def switched_to_manual(**options):
+            result = await read(**options)
+            device.client.mode = 0
+            return result
+
+        device.client.request_state = switched_to_manual
+        with pytest.raises(ValueError, match="does not report a schedule"):
+            await device.async_start_preview()
+        assert not device.client.sent and not device.preview_running
+
+    asyncio.run(run())
+
+
+def test_preview_of_another_modes_schedule_is_refused():
+    async def run():
+        device = _storing_device("facebd", mode=1)
+        with pytest.raises(HomeAssistantError, match="Select Professional mode"):
+            await _act(device, "preview_native_schedule", mode="professional")
+        assert not device.client.sent and not device.preview_running
+        await _act(device, "preview_native_schedule", mode="automatic")
+        assert device.preview_running
+        await _act(device, "stop_preview")
+
+    asyncio.run(run())
+
+
+def test_schedule_action_is_refused_when_the_light_unloads_meanwhile():
+    async def run():
+        device = _storing_device("facebd")
+        hass = _FakeHass(device)
+        _register_services(hass)
+        action = hass.services.handlers[(DOMAIN, "set_native_auto_schedule")]
+        call = SimpleNamespace(data={"schedule": _auto(device)}, context=SimpleNamespace(user_id=None))
+        async with device.command_transaction():
+            waiting = asyncio.create_task(action(call))
+            await asyncio.sleep(0)
+            hass.data[DOMAIN]["entry_1"].unloading = True
+        with pytest.raises(HomeAssistantError):
+            await waiting
+        assert not device.client.sent
 
     asyncio.run(run())

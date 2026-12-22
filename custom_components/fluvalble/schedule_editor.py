@@ -97,7 +97,8 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
 
     key, modes, mode_name = _SCHEDULES[kind]
     normalize = _normalize_effect_schedule if kind == "effects" else editor_schedule
-    async with device.command_transaction():
+    # A refused schedule leaves a running preview or transition alone.
+    async with device.command_transaction(supersede_transition=False):
         check()
         if not await device.async_refresh_state(schedule=key):
             raise ValueError("Unable to read the fixture before saving")
@@ -108,6 +109,8 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
         transport = _transport(device)
         expected, packet = build(device.values.get(key), transport, len(device.numbers()))
         check()
+        if packet and not await device.async_supersede():
+            raise ValueError("The light did not stop its preview. Try again")
         if packet and not await _write_schedule_packet(device, packet, transport):
             raise ValueError(device.command_error_message())
         if packet and not await device.async_refresh_state(schedule=key):
@@ -124,12 +127,23 @@ async def async_save_schedule(device, kind, value, **options):
 
     def build(stored, transport, channel_count):
         if kind != "effects":
-            return whole_schedule(kind, value, stored, transport=transport, channel_count=channel_count)
+            return whole_schedule(
+                kind,
+                value,
+                stored,
+                transport=transport,
+                channel_count=channel_count,
+                edit="baseline" in options,
+            )
+        windows, limit = _normalize_effect_schedule(stored) or [], device.effect_window_limit()
+        # The firmware decides how many windows are written; a wrong guess would drop some.
+        if transport == "facebd" and (device.firmware_version is None or len(windows) > limit):
+            raise ValueError("The light did not report how many timed effects it stores. Reload and try again")
         return effect_schedule(
             value,
-            _normalize_effect_schedule(stored) or [],
+            windows,
             transport=transport,
-            limit=device.effect_window_limit(),
+            limit=limit,
             effects={name: device._native_effect_id(name) for name in device.effect_list() if name != EFFECT_NONE},
         )
 

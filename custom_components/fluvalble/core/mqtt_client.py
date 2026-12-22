@@ -116,6 +116,7 @@ class MqttClient:
         self.last_confirmed_state: dict[int, object] = {}
         self.last_verification_mismatches: dict[int, dict[str, object]] = {}
         self._observed_state: dict[int, object] = {}
+        self._usable_state = False
         self._state_update_event = asyncio.Event()
         self._command_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
@@ -173,7 +174,9 @@ class MqttClient:
         packet = decode_uplink(message.payload)
         if packet is not None:
             state = protocol.decode_cbor_map(packet)
-            if state and self.update_callback(packet):
+            if state:
+                # One field of a split schedule means nothing alone; keep it for the maps that follow.
+                self._usable_state = self.update_callback(packet) or self._usable_state
                 self._observed_state.update(state)
                 self.last_confirmed_state = self.observed_state
                 self._state_update_event.set()
@@ -231,12 +234,13 @@ class MqttClient:
         await self._preempt_poll()
         async with self._read_lock:
             self._observed_state = {}
+            self._usable_state = False
             self._state_update_event.clear()
             try:
                 await self._publish("property_get")
                 async with asyncio.timeout(STATE_TIMEOUT if timeout is None else timeout):
                     while not (
-                        self._observed_state
+                        self._usable_state
                         and self._state_matches(expected_state)
                         and (state_validator is None or state_validator(self.observed_state))
                     ):

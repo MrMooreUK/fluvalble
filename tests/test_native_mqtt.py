@@ -432,6 +432,32 @@ async def test_split_maps_are_accumulated_only_within_fresh_read(broker):
 
 
 @pytest.mark.asyncio
+async def test_schedule_split_over_single_field_maps_is_read(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    fields = {103: 1, 114: [360, 390], 115: [1200, 1230], 116: 0xFFFF, 117: b"\1\2\3\4", 118: bytes(4)}
+
+    async def split(*args, **kwargs):
+        for key, value in fields.items():
+            d.client._message(SimpleNamespace(payload=report({key: value}), retain=False))
+
+    try:
+        await d.client.start()
+        d.client._online = True
+        broker.async_publish.side_effect = split
+        assert await d.async_refresh_state(schedule="native_auto_schedule")
+        assert d.values["native_auto_schedule"]["day_levels"] == [1, 2, 3, 4]
+        # Nothing the integration understands is still not an answer.
+        fields = {200: 1}
+        assert not await d.client.request_state()
+    finally:
+        await d.client.stop()
+
+
+@pytest.mark.asyncio
 async def test_native_device_never_looks_up_ble_and_keeps_entity_ids(broker, monkeypatch):
     import importlib
 
@@ -853,6 +879,7 @@ async def test_native_manual_preset_saves_and_recalls_over_mqtt(broker):
         config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
     )
     saved_mix = {"channel_1": 11, "channel_2": 22, "channel_3": 33, "channel_4": 44}
+    d.configure_manual_settings(None, AsyncMock(), AsyncMock())
     try:
         assert await d.async_set_channels(saved_mix)
         assert await d.async_save_manual_preset(2)
@@ -899,6 +926,21 @@ async def test_native_clock_syncs_each_connection_and_after_offset_change(broker
         assert await writes() == (clock_then_offset, [60])
         d.client._broker_status(False)
         assert await writes() == (clock_then_offset, [60])
+
+        # A light that splits its reply, with the offset key in the last map.
+        answer = broker.async_publish.side_effect
+
+        async def split(hass, topic, payload, **kwargs):
+            if "type:property_set" in payload:
+                return await answer(hass, topic, payload, **kwargs)
+            offset = {protocol.WIFI_TZ_OFFSET_KEY: broker.state[protocol.WIFI_TZ_OFFSET_KEY]}
+            d.client._message(SimpleNamespace(payload=report(STATE), retain=False))
+            later = SimpleNamespace(payload=report(offset), retain=False)
+            asyncio.get_running_loop().call_later(0.05, d.client._message, later)
+
+        broker.async_publish.side_effect = split
+        hours = 3
+        assert await writes() == (clock_then_offset, [180])
     finally:
         await d.client.stop()
 

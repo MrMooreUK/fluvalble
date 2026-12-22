@@ -64,11 +64,15 @@ class FluvalScheduleColours extends HTMLElement {
   request(message,timeout){
     let timer;return Promise.race([this._hass.callWS(message),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('The fixture request timed out. Try Reload when the light is available.')),timeout);})]).finally(()=>clearTimeout(timer));
   }
-  async save(){
-    if([...this.shadowRoot.querySelectorAll('input[type=time]')].some(input=>{
+  // A cleared time is not in the draft, so it must be filled in before the draft is used.
+  timesComplete(){
+    return ![...this.shadowRoot.querySelectorAll('input[type=time]')].some(input=>{
       const bank=input.checkValidity()?null:input.closest('details');if(bank)bank.open=true;
       return !input.reportValidity();
-    }))return;
+    });
+  }
+  async save(){
+    if(!this.timesComplete())return;
     const mode=this.mode,point=this.draft.professional?.[this.selected];
     await this.run(()=>this._hass.callWS({type:'fluvalble/save_schedule',entry_id:this.entry,schedule:mode,value:this.draft[mode],baseline:this.raw[mode]}),({schedule})=>{
       this.raw[mode]=schedule;this.draft[mode]=structuredClone(schedule);
@@ -81,8 +85,8 @@ class FluvalScheduleColours extends HTMLElement {
       this.library=library;this.chosen=name;return '“'+name+'” is '+(value?'saved in':'deleted from')+' Home Assistant.';
     });
   }
-  action(service,message){
-    return this.run(()=>this._hass.callService('fluvalble',service,{entry_id:this.entry},undefined,false),()=>message);
+  action(service,message,data={}){
+    return this.run(()=>this._hass.callService('fluvalble',service,{entry_id:this.entry,...data},undefined,false),()=>message);
   }
   button(parent,text,handler,disabled=false,className='action'){
     const el=element(parent,'button',className,text);el.type='button';el.disabled=this.busy||disabled;el.dataset.key=text;el.onclick=handler;return el;
@@ -135,7 +139,7 @@ class FluvalScheduleColours extends HTMLElement {
         this.renderLibrary(body);
         if(this.mode==='auto')this.renderAuto(body);else this.renderProfessional(body);
         const preview=element(body,'div','actions');
-        this.button(preview,'Preview on light',()=>this.action('preview_native_schedule','The light now runs through its stored day in about 43 seconds. Unsaved changes are not shown.'));
+        this.button(preview,'Preview on light',()=>this.action('preview_native_schedule','The light now runs through its stored day in about 43 seconds. Unsaved changes are not shown.',{mode:modes[0]}));
         this.button(preview,'Stop preview',()=>this.action('stop_preview','Preview stopped.'));
       }
       element(body,'p','note','Changes stay here until saved. Times use the light’s local clock.'+(this.mode==='auto'?' Sunrise and sunset can last up to four hours.':''));
@@ -165,6 +169,7 @@ class FluvalScheduleColours extends HTMLElement {
     };
     const actions=element(body,'div','actions');
     this.button(actions,'Save as…',async()=>{
+      if(!this.timesComplete())return;
       const name=window.prompt('Name for this schedule',saved?loaded:'')?.trim();if(!name)return;
       // Another browser may have saved this name since the card loaded.
       await this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry},10000),data=>{this.library=data.library;});
@@ -207,6 +212,7 @@ class FluvalScheduleColours extends HTMLElement {
       this.selected=points.push({...point,minute})-1;this.render();
     },points.length>=maximum);
     this.button(actions,'Delete timepoint',()=>{points.splice(this.selected,1);this.selected=Math.min(this.selected,points.length-1);this.render();},points.length<=minimum);
+    element(body,'p','note','The light stores '+minimum+' to '+maximum+' timepoints.');
     this.time(body,'Timepoint time',point.minute,value=>{point.minute=value;buttons[this.selected].textContent=format(value);});
     this.channels(body,'point',i=>point['channel_'+(i+1)],(i,value)=>{point['channel_'+(i+1)]=value;});
   }

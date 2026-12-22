@@ -2,6 +2,7 @@
 
 import logging
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,9 +26,10 @@ async def async_manual_settings_storage(hass, entry):
     store = _store(hass, entry)
     try:
         saved = await store.async_load()
-    except OSError:
-        _LOGGER.warning("Unable to load Fluval Manual settings", exc_info=True)
-        saved = None
+    except (OSError, HomeAssistantError):
+        _LOGGER.warning("Unable to load Fluval Manual settings; nothing is saved until the next start", exc_info=True)
+        # Saving now would replace the banks that could not be read.
+        return lambda device: device.configure_manual_settings(None, None)
 
     def attach(device):
         # One document for both kinds of bank, so neither save drops the other.

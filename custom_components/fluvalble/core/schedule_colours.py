@@ -54,8 +54,14 @@ def colour_packet(
     return _professional_packet(edited, transport=transport, channel_count=channel_count)
 
 
-def whole_schedule(kind: str, value: Any, stored: Any, *, transport: str, channel_count: int) -> tuple[Any, bytes]:
-    """Validate a complete auto or professional schedule; return it with its packet."""
+def whole_schedule(
+    kind: str, value: Any, stored: Any, *, transport: str, channel_count: int, edit: bool = False
+) -> tuple[Any, bytes]:
+    """Validate a complete auto or professional schedule; return it with its packet.
+
+    As in the app, an edit of the stored Auto schedule sends current lights only what differs,
+    while replacing it sends every field.
+    """
     edited = editor_schedule(value)
     if kind == "auto":
         if not isinstance(edited, dict) or set(edited) != set(_AUTO_FIELDS):
@@ -66,7 +72,7 @@ def whole_schedule(kind: str, value: Any, stored: Any, *, transport: str, channe
             _check_auto_times(edited)
         _check_levels(edited["day_levels"], channel_count)
         _check_levels(edited["night_levels"], channel_count)
-        return edited, _auto_packet(edited, stored, transport=transport)
+        return edited, _auto_packet(edited, stored if edit or transport == "classic" else None, transport=transport)
     maximum = professional_point_limit(transport)
     if not isinstance(edited, list) or not protocol.OLD_MIN_PRO_POINTS <= len(edited) <= maximum:
         raise ValueError(f"A Professional schedule needs {protocol.OLD_MIN_PRO_POINTS} to {maximum} timepoints")
