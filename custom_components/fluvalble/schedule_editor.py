@@ -128,9 +128,33 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
         return confirmed
 
 
+def _refuse_bad_input(device, kind, value, baseline):
+    """Refuse what this product never stores before connecting, which already sets the light's clock."""
+    product = product_from_id(device.product_id)
+    if product is None:
+        return
+    first_generation = product.manual_preset_count > 0
+    if kind == "effects":
+        names = [name for name in device.effect_list() if name != EFFECT_NONE]
+        # Only AquaSky 3.0 may store seven; its firmware decides (AutoFragment 377-389).
+        limit = 7 if device.product_id == 532 else 1
+        effect_schedule(value, [], transport="facebd", limit=limit, effects=dict.fromkeys(names, 0))
+    else:
+        whole_schedule(
+            kind,
+            value,
+            baseline if isinstance(baseline, dict) else None,
+            transport="classic" if first_generation and kind == "professional" else "facebd",
+            channel_count=product.channel_count,
+            edit=baseline is not None,
+        )
+
+
 async def async_save_schedule(device, kind, value, **options):
     """Replace a whole auto or professional schedule, or all timed effects."""
     from . import _normalize_effect_schedule
+
+    _refuse_bad_input(device, kind, value, options.get("baseline"))
 
     def build(stored, transport, channel_count):
         if kind != "effects":
@@ -241,11 +265,16 @@ async def async_setup_editor(hass):
             }
             return replace_schedule_colours(stored, **edit), colour_packet(stored, transport=transport, **edit)
 
+        async def save_colours(device, options):
+            if (product := product_from_id(device.product_id)) is not None:
+                build(msg["baseline"], "facebd", product.channel_count)  # refuses bad input before connecting
+            return await _async_write_schedule(device, msg["schedule"], build, **options)
+
         await write(
             hass,
             connection,
             msg,
-            lambda device, options: _async_write_schedule(device, msg["schedule"], build, **options),
+            save_colours,
             lambda schedule: {"schedule": schedule} if msg["schedule"] == "professional" else True,
         )
 

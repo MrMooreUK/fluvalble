@@ -55,7 +55,7 @@ class FluvalScheduleColours extends HTMLElement {
   async load(discard=true,refresh=false){
     if(discard&&Object.keys(TABS).some(mode=>this.isDirty(mode))&&!window.confirm('Discard unsaved changes and reload from the light?'))return;
     this.loadGeneration++;
-    await this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry,refresh},refresh?35000:10000),data=>{
+    await this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry,refresh,schedule:this.mode},refresh?35000:10000),data=>{
       if(refresh&&!data.refresh_ok)throw Error('Could not read the light. Check its connection and try Reload.');
       this.fixture=data.fixture;this.library=data.library;this.raw=data.colour_editor;this.draft=structuredClone(this.raw);this.selected=0;
       if(!this.fixture.effect_windows&&this.mode==='effects')this.mode='auto';

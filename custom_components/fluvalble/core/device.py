@@ -412,7 +412,7 @@ class Device:
                         frame.extend(level.to_bytes(2, "big"))
                     async with self.command_transaction(supersede_transition=False):
                         if not await self._async_send_preview(protocol.old_packet(frame)):
-                            self._preview_stop_owed = True
+                            await self._async_send_preview_stop(DAY_MINUTES - 1)
                             return
                 elif isinstance(self.client, Client):
                     self.client.ping()
@@ -2635,15 +2635,13 @@ class Device:
                     if modes and self.values.get("mode") not in modes:
                         return True
                     target: str | None = schedule
-                    # A classic light reports only its active mode, together with the timed effect.
-                    active = schedule == "active" or not client.raw_facebd
-                    if active:
+                    if schedule == "active":
                         target = {
                             "automatic": "native_auto_schedule",
                             "professional": "native_pro_schedule",
                         }.get(str(self.values.get("mode")))
                     if target is None:
-                        return active and self.values.get("mode") == "manual"
+                        return self.values.get("mode") == "manual"
                     if self._schedule_revisions.get(target, 0) > schedule_revisions.get(target, 0):
                         return True
                     if not client.raw_facebd:

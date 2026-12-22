@@ -688,10 +688,16 @@ def state_mismatches(
     observed: Mapping[int, object], expected: Mapping[int, object] | None
 ) -> dict[int, dict[str, object]]:
     """Compare wire values without treating booleans and integers as equal."""
+
+    def used(key: int, value: Any) -> Any:
+        # Unused timed-effect windows are zero; a light may report more of them than were written.
+        effects = key in (WIFI_SCHEDULED_EFFECT_KEY, SPP_EFFECT_SCHEDULE_KEY) and isinstance(value, bytes)
+        return value.rstrip(b"\0") if effects else value
+
     return {
         key: {"expected": value, "confirmed": confirmed}
         for key, value in (expected or {}).items()
-        if type(confirmed := observed.get(key)) is not type(value) or confirmed != value
+        if type(confirmed := observed.get(key)) is not type(value) or used(key, confirmed) != used(key, value)
     }
 
 

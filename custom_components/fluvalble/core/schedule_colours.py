@@ -66,10 +66,7 @@ def whole_schedule(
     if kind == "auto":
         if not isinstance(edited, dict) or set(edited) != set(_AUTO_FIELDS):
             raise ValueError("Provide sunrise, sunset, sleep, and day and night levels")
-        original = editor_schedule(stored) or {}
-        # Times the light already holds may break a limit; its colours stay editable.
-        if not edit or any(edited[name] != original.get(name) for name in ("sunrise", "sunset", "sleep")):
-            _check_auto_times(edited)
+        _check_auto_times(edited, (editor_schedule(stored) or {}) if edit else {})
         _check_levels(edited["day_levels"], channel_count)
         _check_levels(edited["night_levels"], channel_count)
         return edited, _auto_packet(edited, stored if edit or transport == "classic" else None, transport=transport)
@@ -274,9 +271,7 @@ def replace_schedule_colours(
         if times is not None:
             if not isinstance(times, dict) or set(times) != {"sunrise", "sunset", "sleep"}:
                 raise ValueError("Provide sunrise, sunset and sleep timing")
-            # Times the light already holds may break a limit; its colours stay editable.
-            if any(times[name] != result.get(name) for name in times):
-                _check_auto_times(times)
+            _check_auto_times(times, result)
             result.update(deepcopy(times))
     elif isinstance(result, list):
         if type(target) is not int or not 0 <= target < len(result):
@@ -306,8 +301,14 @@ def _check_levels(levels: Any, channel_count: int) -> None:
         raise ValueError("Channel levels must be integers from 0 to 100")
 
 
-def _check_auto_times(times: dict[str, Any]) -> None:
-    """FluvalConnect's limits for sunrise, sunset and night shutoff (sleep)."""
+def _check_auto_times(times: dict[str, Any], stored: dict[str, Any]) -> None:
+    """FluvalConnect's limits for sunrise, sunset and night shutoff (sleep).
+
+    Times the light already holds may break one; as in the app, only limits of a changed time apply.
+    """
+    changed = {name for name in ("sunrise", "sunset", "sleep") if name not in stored or times[name] != stored[name]}
+    if not changed:
+        return
     for name in ("sunrise", "sunset"):
         window = times[name]
         if not isinstance(window, dict) or set(window) != {"hour", "minute", "ramp"}:
@@ -317,9 +318,12 @@ def _check_auto_times(times: dict[str, Any]) -> None:
             raise ValueError("Sunrise and sunset ramps must be 0 to 240 minutes")
     start = _clock_minute(times["sunrise"])
     end = _clock_minute(times["sunset"])
-    if (end - start) % 1440 <= times["sunrise"]["ramp"] + times["sunset"]["ramp"]:
+    if changed != {"sleep"} and (end - start) % 1440 <= times["sunrise"]["ramp"] + times["sunset"]["ramp"]:
         raise ValueError("Sunrise and sunset must not touch or overlap")
-    if times["sleep"] is not None and not 0 < (_clock_minute(times["sleep"]) - end) % 1440 < (start - end) % 1440:
+    if times["sleep"] is None:
+        return
+    sleep, night = (_clock_minute(times["sleep"]) - end) % 1440, (start - end) % 1440
+    if sleep > night or (sleep == 0 and changed != {"sunrise"}) or (sleep == night and changed != {"sunset"}):
         raise ValueError("Sleep must be after sunset and before sunrise")
 
 

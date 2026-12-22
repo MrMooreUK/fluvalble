@@ -1053,8 +1053,11 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
     }
 
 
-async def _async_schedule_payload(hass: HomeAssistant, entry_id: str, *, refresh: bool = False) -> dict[str, Any]:
+async def _async_schedule_payload(
+    hass: HomeAssistant, entry_id: str, *, refresh: bool = False, schedule: str | None = None
+) -> dict[str, Any]:
     """Return fixture-owned schedule readback and the schedules that can be loaded as a draft."""
+    from .schedule_editor import _SCHEDULES
     from .schedule_library import schedule_library
 
     device = _runtime_device(hass.data.get(DOMAIN, {}).get(entry_id))
@@ -1063,6 +1066,10 @@ async def _async_schedule_payload(hass: HomeAssistant, entry_id: str, *, refresh
         try:
             async with asyncio.timeout(30):
                 refresh_ok = bool(device is not None and await device.async_refresh_state(schedule="active"))
+                key, modes, _ = _SCHEDULES["effects"]
+                # Timed effects can arrive after the active schedule; a light that never sent any is not asked.
+                if refresh_ok and schedule == "effects" and device.values.get(key) is not None:
+                    refresh_ok = await device.async_refresh_state(schedule=key, modes=modes)
         except TimeoutError:
             refresh_ok = False
     return {
@@ -1089,6 +1096,7 @@ def _register_websocket(hass: HomeAssistant) -> None:
             vol.Optional("entry_id"): str,
             vol.Optional("mac"): str,
             vol.Optional("refresh", default=False): bool,
+            vol.Optional("schedule"): vol.In(["auto", "professional", "effects"]),
         }
     )
     @websocket_api.async_response
@@ -1106,7 +1114,9 @@ def _register_websocket(hass: HomeAssistant) -> None:
 
         connection.send_result(
             msg["id"],
-            await _async_schedule_payload(hass, entry_id, refresh=msg.get("refresh", False)),
+            await _async_schedule_payload(
+                hass, entry_id, refresh=msg.get("refresh", False), schedule=msg.get("schedule")
+            ),
         )
 
     websocket_api.async_register_command(hass, websocket_get_schedule)

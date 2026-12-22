@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,12 @@ from custom_components.fluvalble import (
 )
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
-from custom_components.fluvalble.core.schedule_colours import EFFECT_WEEKDAYS, editor_schedule
+from custom_components.fluvalble.core.schedule_colours import (
+    EFFECT_WEEKDAYS,
+    editor_schedule,
+    replace_schedule_colours,
+    whole_schedule,
+)
 from custom_components.fluvalble.schedule_editor import async_save_schedule
 from custom_components.fluvalble.schedule_library import factory_schedules
 
@@ -1341,6 +1347,7 @@ def test_replacing_the_schedule_checks_times_the_light_already_holds(transport):
         lamp.state.update(
             {8: bytes((7, 0, 60)), 9: bytes((8, 30, 60))} if transport == "spp" else {114: [420, 480], 115: [450, 510]}
         )
+        await device.async_refresh_state(schedule="active")
         with pytest.raises(HomeAssistantError, match="touch or overlap"):
             await _act(device, "set_native_auto_schedule", schedule=_auto(device, sunset="08:30"))
         assert not lamp.sent
@@ -1561,3 +1568,167 @@ def test_a_command_sends_a_missed_preview_stop_again_once_connected(transport, c
             assert ("did not take the preview stop" in caplog.text) is (missed == 2)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "transport,kind,change,message",
+    [
+        ("mqtt", "auto", {"day_levels": [101] * 4}, "0 to 100"),
+        ("spp", "auto", {"sunset": {"hour": 8, "minute": 0, "ramp": 60}}, "touch or overlap"),
+        ("classic5", "professional", 11, "4 to 10 timepoints"),
+        ("facebd", "professional", 13, "4 to 12 timepoints"),
+        ("spp", "effects", [_THUNDER, {**_THUNDER, "weekdays": ["friday"]}], "at most 1 timed"),
+        ("mqtt", "effects", [{**_THUNDER, "enabled": True, "effect": "Disco"}], "no effect named Disco"),
+        ("classic5", "effects", [_THUNDER], "no timed effects"),
+    ],
+)
+def test_bad_input_is_refused_without_connecting(transport, kind, change, message):
+    """Connecting already sets the light's clock."""
+    device = _storing_device(transport)
+    device._async_ensure_client = AsyncMock(return_value=False)
+    old = factory_schedules(device.spectrum_profile())["auto"].popitem()[1]
+    point = {f"channel_{index}": 1 for index in range(1, device.client.count + 1)}
+    value = {**old, **change} if kind == "auto" else change
+    if kind == "professional":
+        value = [{"minute": minute, **point} for minute in range(change)]
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(async_save_schedule(device, kind, value))
+    connection = _card(device, schedule=kind, value=value, baseline=old if kind == "auto" else [])
+    assert re.search(message, connection.send_error.call_args.args[2])
+    if kind == "auto":
+        edit = {"target": "day", "levels": value["day_levels"]}
+        times = {name: value[name] for name in ("sunrise", "sunset", "sleep")}
+        connection = _card(device, command=1, schedule=kind, baseline=old, times=times, **edit)
+        assert re.search(message, connection.send_error.call_args.args[2])
+    device._async_ensure_client.assert_not_awaited()
+
+
+def test_classic_effect_slot_that_cannot_be_read_is_not_overwritten():
+    async def run():
+        device = _storing_device("classic4")
+        device.client.effect = bytes((0x8A, 20, 0, 20, 30, 99))
+        with pytest.raises(HomeAssistantError, match="Unable to read"):
+            await _act(device, "set_native_effect_schedule", windows=[_THUNDER])
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
+def test_classic_save_is_not_confirmed_by_a_reply_without_the_schedule():
+    async def run():
+        device = _storing_device("classic4")
+        lamp, send, before = device.client, device.client.send_now, device.client.auto
+
+        async def lost(data, **options):
+            await send(data, **options)
+            await lamp.request_state()
+            lamp.auto, lamp.mode = before, 0
+            return True
+
+        lamp.send_now = lost
+        with pytest.raises(HomeAssistantError, match="readback failed"):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert len(lamp.sent) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_a_failed_classic_preview_frame_ends_the_preview_on_the_light(stop_fails):
+    async def run():
+        device = _storing_device("classic4")
+        lamp, send = device.client, device.client.send_now
+
+        async def lossy(data, **options):
+            await send(data, **options)
+            return len(lamp.sent) == 1 or (len(lamp.sent) > 2 and not stop_fails)
+
+        lamp.send_now = lossy
+        with patch("custom_components.fluvalble.core.device.PREVIEW_TICK_SECONDS", 0):
+            await device.async_start_preview()
+            await device._preview_task
+        assert [frame[1] for frame in lamp.sent] == [0x0B, 0x0B, 0x0C]
+        assert not device.preview_running and device._preview_stop_owed is stop_fails
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
+def test_reload_of_the_effects_tab_waits_for_the_effects(transport):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_refresh_state(schedule="active")
+        assert device.values["native_effect_schedule"] == []
+        lamp, request = device.client, device.client.request_state
+        key = protocol.SPP_EFFECT_SCHEDULE_KEY if transport == "spp" else protocol.WIFI_SCHEDULED_EFFECT_KEY
+        lamp.state[key] = bytes((0x8A, 20, 0, 20, 30, 3))
+
+        async def piecemeal(*, state_validator):
+            """Everything but the effects arrives first."""
+            effects = lamp.state.pop(key)
+            first = await request(state_validator=state_validator)
+            lamp.state[key] = effects
+            return first or await request(state_validator=state_validator)
+
+        lamp.request_state = piecemeal
+        payload = await _async_schedule_payload(_FakeHass(device), "entry_1", refresh=True, schedule="effects")
+        assert payload["refresh_ok"] is True
+        assert [window["start"] for window in payload["colour_editor"]["effects"]] == ["20:00"]
+
+    asyncio.run(run())
+
+
+def test_unused_effect_windows_do_not_fail_the_readback():
+    window, other = bytes((0x8A, 20, 0, 20, 30, 3)), bytes((0x81, 9, 0, 10, 0, 1))
+    for key in (protocol.WIFI_SCHEDULED_EFFECT_KEY, protocol.SPP_EFFECT_SCHEDULE_KEY):
+        assert not protocol.state_mismatches({key: window.ljust(42, b"\0")}, {key: window})
+        assert not protocol.state_mismatches({key: window}, {key: window.ljust(42, b"\0")})
+        assert protocol.state_mismatches({key: window + other}, {key: window})
+        assert protocol.state_mismatches({key: bytes(42)}, {key: window})
+        assert protocol.state_mismatches({}, {key: bytes(6)})
+    assert protocol.state_mismatches({117: bytes(4)}, {117: bytes(5)})
+
+
+@pytest.mark.parametrize(
+    "stored,change,message",
+    [
+        # Sunrise 07:00-08:00, sunset 19:00-20:00.
+        ({"sleep": "20:00"}, {"sunrise": ("07:30", 60)}, None),
+        ({"sleep": "20:00"}, {"sunset": ("20:00", 30)}, "after sunset"),
+        ({"sleep": "20:00"}, {"sleep": "07:00"}, "after sunset"),
+        ({"sleep": "07:00"}, {"sunset": ("20:30", 60)}, None),
+        ({"sleep": "07:00"}, {"sunrise": ("07:00", 90)}, "after sunset"),
+        ({"sleep": "07:00"}, {"sunrise": ("06:30", 60)}, "after sunset"),
+        ({"sleep": "22:00"}, {"sunset": ("22:30", 60)}, "after sunset"),
+        ({"sleep": "22:00", "sunset": ("08:00", 60)}, {"sleep": None}, None),
+        ({"sleep": "22:00", "sunset": ("08:00", 60)}, {"sleep": "23:00"}, None),
+        ({"sleep": "22:00", "sunset": ("08:00", 60)}, {"sunset": ("08:00", 90)}, "touch or overlap"),
+    ],
+)
+def test_card_edits_are_held_to_the_limits_of_the_changed_time(stored, change, message):
+    """FluvalConnect AutoFragment 2280-2357."""
+
+    def clock(value):
+        return value and {"hour": int(value[:2]), "minute": int(value[3:])}
+
+    def times(changes):
+        return {
+            name: {**clock(value[0]), "ramp": value[1]} if isinstance(value, tuple) else clock(value)
+            for name, value in changes.items()
+        }
+
+    old = {**times({"sunrise": ("07:00", 60), "sunset": ("20:00", 60), **stored})}
+    old.update(day_levels=[1] * 4, night_levels=[0] * 4)
+    new = {**old, **times(change)}
+    options = {"channel_count": 4, "levels": [1] * 4, "target": "day"}
+    changed = {name: new[name] for name in ("sunrise", "sunset", "sleep")}
+    saves = (
+        lambda: whole_schedule("auto", new, old, transport="facebd", channel_count=4, edit=True)[0],
+        lambda: replace_schedule_colours(old, times=changed, **options),
+    )
+    for save in saves:
+        if message:
+            with pytest.raises(ValueError, match=message):
+                save()
+        else:
+            assert save() == new

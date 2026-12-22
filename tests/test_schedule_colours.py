@@ -392,6 +392,7 @@ def test_editor_time_save_requires_exact_hardware_readback(confirmed):
         yield
 
     device = SimpleNamespace(
+        product_id=None,
         command_transaction=transaction,
         async_supersede=AsyncMock(return_value=True),
         numbers=lambda: range(4),
@@ -498,6 +499,7 @@ def _save_device(*, values, refresh_results=(True, True), send_result=True, erro
         return next(results)
 
     return SimpleNamespace(
+        product_id=None,
         command_transaction=transaction,
         async_supersede=AsyncMock(return_value=True),
         numbers=lambda: range(4),
