@@ -1457,6 +1457,43 @@ def test_a_preview_stop_the_light_refused_is_sent_again(transport):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp", "classic4"])
+def test_the_stop_action_sends_the_stop_every_time(transport):
+    """A stop can get lost over local MQTT without a trace."""
+
+    async def run():
+        device = _storing_device(transport)
+        await device.async_start_preview()
+        await _act(device, "stop_preview")
+        device.client.sent.clear()
+        await _act(device, "stop_preview")
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        assert device.client.sent == [stop]
+        # Unloading and shutting down leave an idle light alone.
+        assert await device.async_stop_preview()
+        assert device.client.sent == [stop]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("selector", ["device_id", "entry_id", "mac"])
+def test_schedule_actions_refuse_an_empty_light_instead_of_using_the_only_one(selector):
+    from homeassistant.exceptions import ServiceValidationError
+
+    async def run():
+        device = _storing_device("facebd")
+        for action, data in (
+            ("set_native_auto_schedule", {"schedule": _auto(device)}),
+            ("set_native_pro_schedule", {"points": _points(device, "06:00", "08:00", "12:00", "18:00")}),
+            ("set_native_effect_schedule", {"windows": []}),
+        ):
+            with pytest.raises(ServiceValidationError):
+                await _act(device, action, **{selector: ""}, **data)
+        assert not device.client.sent
+
+    asyncio.run(run())
+
+
 def test_classic_preview_does_not_play_a_schedule_of_the_mode_before():
     async def run():
         device = _storing_device("classic4")

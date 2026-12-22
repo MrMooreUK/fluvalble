@@ -101,7 +101,9 @@ natural end. Classic controllers get `68 0B` with 16-bit levels in tenths of a
 percent about every 100 ms, then `68 0C`. A lost connection does not end a preview.
 A stop that did not reach the light is sent again with the next command. **Stop
 preview** and the schedule actions report it; other commands only log it, so a
-light can always be switched off.
+light can always be switched off. Over local MQTT a light does not confirm the
+stop, so the action sends it every time: use **Stop preview** again if the light
+plays on.
 
 FACEBD daylight-saving state is reported through CBOR key `99`. Clock
 synchronization sends the Home Assistant host's UTC offset and Unix time using

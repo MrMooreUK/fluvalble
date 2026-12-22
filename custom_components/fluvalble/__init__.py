@@ -800,12 +800,15 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def async_stop_preview(call: ServiceCall) -> None:
         device = get_device(call)
-        if not await device.async_stop_preview():
+        if not await device.async_stop_preview(always=True):
             raise _command_error(device.command_error_message())
 
     async def save_schedule(call: ServiceCall, kind: str, value: Any) -> None:
         from .schedule_editor import async_save_schedule
 
+        # A template that came out empty must not pick the only light and replace its schedule.
+        if any(call.data.get(selector) == "" for selector in (ATTR_DEVICE_ID, "entry_id", "mac")):
+            raise _action_validation_error("selected_device_missing")
         device = get_device(call)
 
         def check() -> None:

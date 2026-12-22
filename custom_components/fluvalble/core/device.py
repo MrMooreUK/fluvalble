@@ -371,9 +371,13 @@ class Device:
                 curve = await self._async_read_preview_curve(mode)
             self._preview_task = asyncio.create_task(self._async_run_preview(curve))
 
-    async def async_stop_preview(self) -> bool:
-        """Stop a running preview; false if the lamp did not take the stop."""
+    async def async_stop_preview(self, *, always: bool = False) -> bool:
+        """Stop a running preview; false if the lamp did not take the stop.
+
+        always sends the stop even when none is due: over local MQTT nothing tells that one got lost.
+        """
         async with self.command_transaction(supersede_transition=False, stop_preview=False):
+            self._preview_stop_owed |= always
             return await self._async_end_preview()
 
     async def _async_read_preview_curve(self, mode: str) -> tuple[tuple[int, tuple[int, ...]], ...]:
@@ -1703,7 +1707,7 @@ class Device:
         )
 
     def _manual_identity(self) -> tuple[Any, ...]:
-        return (self.mac, self.product_id, self.spectrum_profile(), tuple(self.numbers()))
+        return (self.mac.upper(), self.product_id, self.spectrum_profile(), tuple(self.numbers()))
 
     def configure_manual_settings(self, saved, persist, persist_presets=None) -> None:
         """Attach HA storage without connecting, writing or changing current values."""
@@ -1718,7 +1722,7 @@ class Device:
     def stored_bank(self, levels: dict[str, int]) -> dict[str, Any]:
         """Return levels in the form _valid_bank reads back."""
         return {
-            "mac": self.mac,
+            "mac": self.mac.upper(),
             "product_id": self.product_id,
             "spectrum_profile": self.spectrum_profile(),
             "levels": [levels[channel] for channel in self.numbers()],
@@ -1736,7 +1740,9 @@ class Device:
 
     def _valid_bank(self, saved: object) -> dict[str, int] | None:
         """Return one stored bank only if it fits the fixture as identified now."""
-        if not isinstance(saved, dict) or saved.get("mac") != self.mac or saved.get("product_id") != self.product_id:
+        if not isinstance(saved, dict) or saved.get("product_id") != self.product_id:
+            return None
+        if str(saved.get("mac")).upper() != self.mac.upper():  # Bluetooth adapters differ in letter case
             return None
         if saved.get("spectrum_profile") != self.spectrum_profile():
             return None

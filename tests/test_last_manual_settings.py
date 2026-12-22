@@ -844,6 +844,21 @@ def test_leaving_an_effect_after_a_restart_returns_to_the_saved_mix():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "stored, now", [("AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:ff"), ("aa:bb:cc:dd:ee:ff", "AA:BB:CC:DD:EE:FF")]
+)
+def test_stored_colours_survive_a_change_of_letter_case_in_the_address(stored, now):
+    device = make_device(328, "classic")
+    device.address = stored
+    bank = saved(device, [20, 40, 60, 80])
+    levels = [20, 40, 60, 80]
+    device.configure_manual_settings({**bank, "effect_mix": bank}, AsyncMock())
+    device.address = now
+    assert device.has_last_manual_settings()
+    assert list(device._valid_bank(bank).values()) == levels
+    assert device.stored_bank(dict(zip(device.numbers(), levels)))["mac"] == "AA:BB:CC:DD:EE:FF"
+
+
 @pytest.mark.parametrize("mode", ["automatic", "manual"])
 def test_a_classic_effect_waits_for_the_mix_it_would_replace(mode):
     """The light reports its mix in Manual mode only, and an effect clears it there."""

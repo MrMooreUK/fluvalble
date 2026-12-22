@@ -162,8 +162,11 @@ class FluvalScheduleColours extends HTMLElement {
       const {schedule,text}=select.selectedOptions[0];
       if(schedule&&(!this.isDirty()||window.confirm('Discard unsaved changes and load “'+text+'”?'))){
         this.draft[kind]=structuredClone(schedule);this.selected=0;this.chosen=text;
-        if(kind==='auto'&&!this.fixture.night_shutoff)this.draft.auto.sleep=null;
         this.message='“'+text+'” is loaded here. Press Save changes to store it on the light.';
+        if(kind==='auto'&&schedule.sleep&&!this.fixture.night_shutoff){
+          this.draft.auto.sleep=null;
+          this.message+=' This light has no night shutoff, so the night colours stay on until sunrise.';
+        }
       }
       this.render();
     };
