@@ -44,7 +44,11 @@ from .effects import (
     four_effect_name,
 )
 from . import protocol
-from .products import product_from_id, product_id_from_manufacturer_data
+from .products import (
+    firmware_from_manufacturer_data,
+    product_from_id,
+    product_id_from_manufacturer_data,
+)
 from .scheduled_state import interpolate_levels, weather_may_be_active
 
 if TYPE_CHECKING:
@@ -486,6 +490,11 @@ class Device:
             if product is not None and product.model is not None:
                 self.model = product.model
                 self.conn_info["model"] = self.model
+        # Only classic lights advertise firmware; current ones report it in readback.
+        if (firmware := firmware_from_manufacturer_data(advertisement.manufacturer_data)) is not None:
+            if self._store_firmware_version(firmware):
+                for handler in self.updates_component:
+                    handler()
         self.facebd = self._uses_facebd_protocol(
             device.name,
             advertisement.service_uuids,

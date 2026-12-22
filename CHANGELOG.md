@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Manual presets P1-P4 on current lights (FACEBD and FFF0/SPP), stored in Home
   Assistant, with the same scenes and actions as first-generation lights.
+- First-generation lights show their advertised firmware version in device
+  information.
 - Per-fixture BLE connection modes: disconnect when idle (unchanged default),
   disconnect after use, or keep connected.
 

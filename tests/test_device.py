@@ -2592,3 +2592,25 @@ def test_classic_manufacturer_data_is_not_facebd_protocol_evidence():
 
     assert device.facebd is False
     assert device.numbers() == AQUASKY_NUMBERS
+
+
+def test_classic_advertisement_fills_firmware_version():
+    device = _make_device(name="AquaSky2.0_Test", model="AquaSky 2.0 Bluetooth LED")
+    device.client = SimpleNamespace(command_write_uuid=None, device=None)
+    updates = []
+    device.register_update("firmware_version", lambda: updates.append(device.firmware_version))
+
+    def advertise(key, payload):
+        advertisement = SimpleNamespace(manufacturer_data={key: payload}, rssi=-60, service_uuids=[], service_data={})
+        device.update_ble(SimpleNamespace(address=device.mac, name=device.name, details={}), advertisement)
+
+    # Not digits, too short, and a current light (532, ASCII "0214"): all stay empty.
+    advertise(0x3130, b"48\x00\x01\x02\x03")
+    advertise(0x3130, b"4801")
+    advertise(0x3230, b"140103")
+    assert device.firmware_version is None
+
+    advertise(0x3130, bytes.fromhex("3438303130330000"))
+    assert device.product_id == 328
+    assert device.firmware_version == "103"
+    assert updates[-1] == "103"

@@ -224,3 +224,13 @@ def product_id_from_manufacturer_data(
                 return product_id
 
     return None
+
+
+def firmware_from_manufacturer_data(manufacturer_data: dict[Any, bytes | bytearray]) -> int | None:
+    """Return a classic fixture's firmware: the four digits after its ASCII product ID."""
+    for raw_key, raw_value in manufacturer_data.items():
+        product = product_from_id(product_id_from_manufacturer_data({raw_key: raw_value}))
+        digits = bytes(raw_value)[2:6] if product is not None and product.manual_preset_count else b""
+        if len(digits) == 4 and digits.isdigit():
+            return int(digits)
+    return None
