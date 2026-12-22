@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Timed weather effects are read with the right weekday; they were shown one day
+  late.
 - Sync the clock and UTC offset on each local MQTT connection, and again on a
   live connection after a summer/winter time change.
 - First-generation lights keep your colour mix through an Off during an effect,

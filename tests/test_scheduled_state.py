@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.fluvalble import _normalize_effect_schedule
 from custom_components.fluvalble.core.device import Device
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.scheduled_state import interpolate_levels, weather_may_be_active
@@ -463,7 +464,7 @@ def test_weather_weekdays_and_midnight_boundaries():
             "enabled": True,
             "start": "23:00",
             "end": "01:00",
-            "weekdays": [True, False, False, False, False, False, False],
+            "weekdays": [False, True, False, False, False, False, False],
         }
     ]
     assert weather_may_be_active(windows, datetime(2026, 9, 7, 23, 0))
@@ -471,6 +472,16 @@ def test_weather_weekdays_and_midnight_boundaries():
     assert not weather_may_be_active(windows, datetime(2026, 9, 8, 1, 0))
     assert not weather_may_be_active(windows, datetime(2026, 9, 8, 23, 0))
     assert not weather_may_be_active(windows, datetime(2026, 9, 7, 0, 30))
+
+
+def test_weather_flag_bit_0_is_sunday():
+    # The app's flags 0x81: enabled, Sunday only. 6 September 2026 is a Sunday.
+    windows = protocol.decode_spp_effect_schedule({15: bytes((0x81, 23, 0, 1, 0, 1))})
+    assert weather_may_be_active(windows, datetime(2026, 9, 6, 23, 0))
+    assert weather_may_be_active(windows, datetime(2026, 9, 7, 0, 30))
+    assert not weather_may_be_active(windows, datetime(2026, 9, 5, 23, 0))
+    assert not weather_may_be_active(windows, datetime(2026, 9, 7, 23, 0))
+    assert _normalize_effect_schedule(windows)[0]["weekdays"] == ["sunday"]
 
 
 @pytest.mark.asyncio

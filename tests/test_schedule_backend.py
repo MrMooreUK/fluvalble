@@ -334,7 +334,7 @@ def test_effect_schedule_normalizes_submitted_and_fixture_shapes():
                 "end_hour": 12,
                 "end_minute": 15,
                 "effect_id": 2,
-                "weekdays": [True, False, True, False, False, False, False],
+                "weekdays": [False, True, False, True, False, False, False],
                 "enabled": True,
             }
         ]
@@ -383,7 +383,7 @@ def test_fixture_schedule_readback_normalizes_protocol_shapes():
                     "start": "12:00",
                     "end": "12:10",
                     "effect": "Lightning",
-                    "weekdays": [True, False, True, False, False, False, False],
+                    "weekdays": [False, True, False, True, False, False, False],
                     "enabled": True,
                 }
             ],

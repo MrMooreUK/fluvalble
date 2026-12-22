@@ -205,14 +205,15 @@ SERVICE_STOP_PREVIEW = "stop_preview"
 SERVICES_REGISTERED = "services_registered"
 WEBSOCKET_REGISTERED = "websocket_registered"
 NATIVE_SCHEDULE_CHANNELS = tuple(f"channel_{index}" for index in range(1, 6))
+# Wire order of the timed-effect flags: bit 0 is Sunday.
 NATIVE_EFFECT_WEEKDAYS = (
+    "sunday",
     "monday",
     "tuesday",
     "wednesday",
     "thursday",
     "friday",
     "saturday",
-    "sunday",
 )
 SERVICE_TARGET_FIELDS: dict[Any, Any] = {
     vol.Optional(ATTR_DEVICE_ID): str,
