@@ -198,7 +198,12 @@ class FluvalLight(FluvalEntity, LightEntity):
 
         # Auto/Pro readback does not populate Manual channels. Their cached
         # zero values must not turn a plain power action into a colour write.
-        if self.device.uses_classic_scheduled_state() or self.device.master_brightness() > 0:
+        # async_set_switch also restores the mix zeroed by an Off during an effect.
+        if (
+            self.device.uses_classic_scheduled_state()
+            or self.device.master_brightness() > 0
+            or self.device.effect_off_mix
+        ):
             if not await self.device.async_set_switch("led_on_off", True):
                 self._raise_command_error()
             self.internal_update()

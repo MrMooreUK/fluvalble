@@ -28,6 +28,7 @@ from custom_components.fluvalble import (
     sensor,
     switch,
 )
+from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
 
 
@@ -917,3 +918,65 @@ def test_registry_lookup_older_ha_is_scoped_to_config_entry():
         lookup.assert_called_once_with(registry, "entry_1")
     with patch.object(integration.dr, "async_entries_for_config_entry", return_value=[unrelated], create=True):
         assert integration._registry_device_for_entry(registry, entry, device) is None
+
+
+def _classic_after_effect_off():
+    """A 328 running an effect over a 20/40/60/80 mix, then turned off; returns sent packets too."""
+    device = _make_device()
+    device.product_id = 328
+    device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb", last_error=None)
+    device.values.update(channel_1=20, channel_2=40, channel_3=60, channel_4=80)
+    device.async_refresh_state = AsyncMock(return_value=True)
+    device._fresh_manual_bank = lambda revisions: True
+    device.async_try_classic_power_on = AsyncMock(return_value=None)
+    packets = []
+
+    async def send(packet):
+        packets.append(packet)
+        return True
+
+    device._async_send_packet = AsyncMock(side_effect=send)
+    entity = light.FluvalLight(device, "light")
+
+    async def run():
+        assert await device.async_set_effect("Full moon")
+        await entity.async_turn_off()
+        packets.clear()
+
+    return device, entity, packets, run
+
+
+@pytest.mark.parametrize("path", ["light", "switch", "effect_again"])
+def test_plain_on_after_effect_off_restores_the_users_mix(path):
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        if path == "effect_again":
+            assert await device.async_set_effect("Lightning")
+            await entity.async_turn_off()
+            packets.clear()
+        if path == "switch":
+            assert await device.async_set_switch("led_on_off", True)
+        else:
+            await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+        assert [device.values[c] for c in device.numbers()] == [20, 40, 60, 80]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "levels"),
+    [({ATTR_BRIGHTNESS: 102}, [10, 20, 30, 40]), ({ATTR_RGB_COLOR: (255, 0, 0)}, None)],
+)
+def test_explicit_colour_or_brightness_wins_after_effect_off(kwargs, levels):
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        expected = levels or list(device.channels_from_aquasky_rgb((255, 0, 0), 255).values())
+        await entity.async_turn_on(**kwargs)
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet(expected)]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())

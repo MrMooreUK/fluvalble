@@ -248,6 +248,8 @@ class Device:
         self._commanded_channels: dict[str, int] | None = None
         self._commanded_at: float | None = None
         self._effect_restore_channels: dict[str, int] | None = None
+        # Classic lamps are zeroed to clear weather on Off; this is the mix owed to the next On.
+        self.effect_off_mix: dict[str, int] | None = None
         self._restore_previous_mode = bool(config_data.get(CONF_RESTORE_PREVIOUS_MODE, DEFAULT_RESTORE_PREVIOUS_MODE))
         self._channel_restore_mode: str | None = None
         self._channel_restore_task: asyncio.Task[None] | None = None
@@ -1130,6 +1132,8 @@ class Device:
         old_restore = self._effect_restore_channels
         if not self.values.get("effect"):
             static_channels = self._channel_snapshot()
+            if not any(static_channels.values()):
+                static_channels = self.effect_off_mix or static_channels
             if any(static_channels.values()):
                 self._effect_restore_channels = static_channels
 
@@ -1196,6 +1200,7 @@ class Device:
 
         if self._effect_readback_revision == effect_revision:
             self.values["effect"] = effect
+            self.effect_off_mix = None
         elif self.values.get("effect") != effect:
             self._set_diagnostic_error("effect_unconfirmed", "Fixture readback did not confirm the requested effect")
             return False
@@ -1469,12 +1474,12 @@ class Device:
                 return False
         else:
             channels = self.numbers()
-            peak = max(int(self.values[channel]) for channel in channels)
+            source = self.values
+            if self.effect_off_mix and not any(self._channel_values()):
+                source = self.effect_off_mix
+            peak = max(int(source[channel]) for channel in channels)
             values = (
-                {
-                    channel: min(100, max(0, round(int(self.values[channel]) * brightness / peak)))
-                    for channel in channels
-                }
+                {channel: min(100, max(0, round(int(source[channel]) * brightness / peak))) for channel in channels}
                 if peak
                 else default_channels()
                 if default_channels is not None
@@ -1497,6 +1502,7 @@ class Device:
             single_channel=single_channel,
         )
         if ok:
+            self.effect_off_mix = None
             if remember_manual and self._manual_settings_save is not None:
                 await self._async_remember_manual(targets, manual_revisions)
             # Physical channel values are authoritative. Forget any cached RGB
@@ -1840,7 +1846,13 @@ class Device:
             # The APK exits weather through manual channels. Hardware product
             # 328 confirmed zero-then-Off clears weather retained by bare Off.
             # Still attempt Off if the preceding channel write fails.
+            revisions = dict(self._control_readback_revision)
             effect_cleared = await self._async_send_packet(protocol.old_all_zone_packet([0] * len(self.numbers())))
+            if effect_cleared:
+                self.effect_off_mix = self._effect_restore_channels
+                for channel in self.numbers():
+                    if self._control_readback_revision[channel] == revisions[channel]:
+                        self.values[channel] = 0
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_switch_packet(value))
         elif self._uses_spp_protocol():
@@ -1860,9 +1872,30 @@ class Device:
             # Retain a successful explicit power command in presentation; a
             # timer must not undo the user's off indication with the curve.
             self._scheduled_power_off = not value
+        # A nonzero bank means something else set the lamp since; that wins.
+        if (
+            attr == "led_on_off"
+            and value
+            and self.effect_off_mix
+            and self.values.get("mode") == "manual"
+            and not any(self._channel_values())
+        ):
+            ok = await self._async_restore_effect_off_mix()
         for handler in self.updates_component:
             handler()
         return ok and effect_cleared
+
+    async def _async_restore_effect_off_mix(self) -> bool:
+        """Write the pre-effect mix after power On; staging it while off does not survive."""
+        mix = self.effect_off_mix
+        revisions = dict(self._control_readback_revision)
+        if not await self._async_send_packet(protocol.old_all_zone_packet([mix[c] for c in self.numbers()])):
+            return False
+        for channel in self.numbers():
+            if self._control_readback_revision[channel] == revisions[channel]:
+                self.values[channel] = mix[channel]
+        self.effect_off_mix = None
+        return True
 
     @serialized_device_command
     async def async_set_daylight_saving_time(self, enabled: bool) -> bool:
