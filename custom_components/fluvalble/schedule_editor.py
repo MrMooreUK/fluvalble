@@ -157,7 +157,7 @@ async def async_setup_editor(hass):
                         times=msg.get("times"),
                     )
                     packet = colour_packet(
-                        current,
+                        device.values.get(key),
                         transport=transport,
                         channel_count=len(device.numbers()),
                         levels=msg["levels"],
