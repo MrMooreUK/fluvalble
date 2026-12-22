@@ -642,3 +642,128 @@ def test_restore_refusal_message_wins_over_stale_ble_client_error():
         assert str(err.value) == "connect failed: TimeoutError: stale"
 
     asyncio.run(run())
+
+
+def _manual_report_on_refresh(device, transport):
+    async def refresh(**kwargs):
+        report(device, transport, [device.values[c] for c in device.numbers()])
+        return True
+
+    device.async_refresh_state = AsyncMock(side_effect=refresh)
+
+
+@pytest.mark.parametrize(("product", "transport"), [(328, "classic"), (305, "classic"), (532, "facebd"), (545, "spp")])
+def test_save_change_recall_manual_preset_sends_saved_channels(product, transport):
+    async def run():
+        device = make_device(product, transport)
+        count = len(device.numbers())
+        saved_levels = [15 + i * 10 for i in range(count)]
+        report(device, transport, saved_levels)
+        if transport == "classic":
+            device.values["native_manual_presets"] = [[0] * count] * 4
+        _manual_report_on_refresh(device, transport)
+        device._async_send_packet = AsyncMock(return_value=True)
+
+        assert await device.async_save_manual_preset(2)
+        # Only classic lamps have preset memory to write.
+        assert [c.args[0] for c in device._async_send_packet.await_args_list] == (
+            [protocol.old_save_manual_preset_packet(1)] if transport == "classic" else []
+        )
+        assert await device.async_set_channels(dict(zip(device.numbers(), [90] * count)))
+        assert await device.async_recall_manual_preset(2)
+        builder = {
+            "classic": protocol.old_all_zone_packet,
+            "facebd": protocol.wifi_all_zone_packet,
+            "spp": protocol.spp_all_zone_packet,
+        }[transport]
+        assert device._async_send_packet.await_args.args[0] == builder(saved_levels)
+
+    asyncio.run(run())
+
+
+def test_unsaved_current_preset_is_unavailable_and_refused():
+    from custom_components.fluvalble.scene import create_entities
+
+    async def run():
+        device = make_device()
+        device.client = SimpleNamespace(spp_transport=True, command_write_uuid=None, last_error=None)
+        device._async_send_packet = AsyncMock()
+        scenes = create_entities(device)
+        assert [s.attr for s in scenes] == [f"manual_preset_{slot}" for slot in range(1, 5)]
+        assert not any(s._attr_available for s in scenes)
+        assert not await device.async_recall_manual_preset(1)
+        assert "has not been saved" in device.diagnostics["last_error"]
+        device._async_send_packet.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_current_preset_save_is_refused_while_an_effect_runs():
+    async def run():
+        device = make_device()
+        report(device, "spp", [30] * 5)
+        _manual_report_on_refresh(device, "spp")
+        device.values["effect"] = "lightning"
+        persist = AsyncMock()
+        device.configure_manual_settings(None, AsyncMock(), persist)
+        assert not await device.async_save_manual_preset(1)
+        assert device.diagnostics["status"] == "manual_preset_effect_running"
+        persist.assert_not_awaited()
+        assert not device.manual_preset_available(1)
+
+    asyncio.run(run())
+
+
+def test_current_preset_and_last_manual_bank_share_storage_without_loss():
+    from custom_components.fluvalble.manual_settings import async_manual_settings_storage, async_remove_manual_settings
+
+    async def run():
+        disk = {}
+
+        class Store:
+            def __init__(self, hass, version, key):
+                self.key = key
+
+            async def async_load(self):
+                return deepcopy(disk.get(self.key))
+
+            def async_delay_save(self, data_func, delay):
+                disk[self.key] = deepcopy(data_func())
+
+            async def async_remove(self):
+                disk.pop(self.key, None)
+
+        entry = SimpleNamespace(entry_id="one")
+
+        async def reload():
+            device = make_device()
+            (await async_manual_settings_storage(None, entry))(device)
+            _manual_report_on_refresh(device, "spp")
+            return device
+
+        with patch("custom_components.fluvalble.manual_settings.Store", Store):
+            # A file written before presets existed still loads.
+            disk["fluvalble.one.manual_settings"] = saved(make_device(), [35] * 5)
+            device = await reload()
+            assert device.has_last_manual_settings()
+            assert not device.manual_preset_available(1)
+            report(device, "spp", [60] * 5)
+            assert await device.async_save_manual_preset(1)
+
+            device = await reload()
+            assert device._last_manual_settings == dict.fromkeys(device.numbers(), 35)
+            assert device._manual_preset_values(1) == [60] * 5
+            await device._manual_settings_save(dict.fromkeys(device.numbers(), 45))
+
+            device = await reload()
+            assert device._last_manual_settings == dict.fromkeys(device.numbers(), 45)
+            assert device._manual_preset_values(1) == [60] * 5
+
+            for key, wrong in (("mac", "11:22:33:44:55:66"), ("product_id", 532), ("levels", [60] * 4)):
+                disk["fluvalble.one.manual_settings"]["presets"]["2"] = {**saved(device, [60] * 5), key: wrong}
+                assert not (await reload()).manual_preset_available(2)
+
+            await async_remove_manual_settings(None, entry)
+            assert disk == {}
+
+    asyncio.run(run())

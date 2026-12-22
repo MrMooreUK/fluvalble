@@ -70,7 +70,7 @@ set_channels:
 
 recall_manual_preset:
   name: Recall manual preset
-  description: Apply one fixture-resident P1-P4 preset on a supported first-generation Fluval light. The light must be on and its presets must have been read successfully.
+  description: Apply one P1-P4 preset. The light must be on and the slot must hold a preset. First-generation lights keep presets in the lamp; newer lights keep them in Home Assistant.
   fields:
     device_id:
       name: Light
@@ -81,7 +81,7 @@ recall_manual_preset:
           integration: fluvalble
     slot:
       name: Preset slot
-      description: Fixture-resident manual preset P1 through P4.
+      description: Manual preset P1 through P4.
       required: true
       selector:
         number:
@@ -92,7 +92,7 @@ recall_manual_preset:
 
 save_manual_preset:
   name: Save manual preset
-  description: Save the current channel levels in fixture slot P1-P4 on a supported first-generation Fluval light.
+  description: Save the current channel levels as preset P1-P4 while in Manual mode. First-generation lights store it in the lamp; newer lights store it in Home Assistant.
   fields:
     device_id:
       name: Light
@@ -103,7 +103,7 @@ save_manual_preset:
           integration: fluvalble
     slot:
       name: Preset slot
-      description: Fixture-resident manual preset P1 through P4.
+      description: Manual preset P1 through P4.
       required: true
       selector:
         number:

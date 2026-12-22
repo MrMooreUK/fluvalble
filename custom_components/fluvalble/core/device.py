@@ -211,6 +211,9 @@ class Device:
         self._session_manual_settings: dict[str, int] | None = None
         self._session_manual_identity: tuple[Any, ...] | None = None
         self._manual_settings_save: Callable[[dict[str, int]], Awaitable[None]] | None = None
+        # P1-P4 banks for current lights, keyed by slot number as a string.
+        self._manual_presets: dict[str, Any] = {}
+        self._manual_presets_save: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         # Set only when the latest Restore was refused for not being in Manual,
         # so the button shows that message instead of a stale BLE client error.
         self.restore_refusal_message: str | None = None
@@ -1515,10 +1518,13 @@ class Device:
     def _manual_identity(self) -> tuple[Any, ...]:
         return (self.mac, self.product_id, self.spectrum_profile(), tuple(self.numbers()))
 
-    def configure_manual_settings(self, saved, persist) -> None:
+    def configure_manual_settings(self, saved, persist, persist_presets=None) -> None:
         """Attach HA storage without connecting, writing or changing current values."""
         self._manual_settings_save = persist
+        self._manual_presets_save = persist_presets
         self._stored_manual_settings = saved
+        presets = saved.get("presets") if isinstance(saved, dict) else None
+        self._manual_presets = dict(presets) if isinstance(presets, dict) else {}
 
     def _current_manual_bank(self) -> tuple[dict[str, int], tuple[Any, ...]] | None:
         """Return the saved bank and identity only if it fits the fixture as identified now."""
@@ -1527,18 +1533,22 @@ class Device:
             if self._session_manual_identity != identity:
                 return None
             return dict(self._session_manual_settings), identity
-        saved = self._stored_manual_settings
+        levels = self._valid_bank(self._stored_manual_settings)
+        return None if levels is None else (levels, identity)
+
+    def _valid_bank(self, saved: object) -> dict[str, int] | None:
+        """Return one stored bank only if it fits the fixture as identified now."""
         if not isinstance(saved, dict) or saved.get("mac") != self.mac or saved.get("product_id") != self.product_id:
             return None
         if saved.get("spectrum_profile") != self.spectrum_profile():
             return None
-        channels = identity[3]
+        channels = self.numbers()
         levels = saved.get("levels")
         if not isinstance(levels, list) or len(levels) != len(channels):
             return None
         if any(type(value) is not int or not 0 <= value <= 100 for value in levels):
             return None
-        return dict(zip(channels, levels, strict=True)), identity
+        return dict(zip(channels, levels, strict=True))
 
     @property
     def _last_manual_settings(self) -> dict[str, int] | None:
@@ -1870,7 +1880,10 @@ class Device:
         return True
 
     def _manual_preset_values(self, slot: int) -> list[int] | None:
-        """Return one complete classic preset from fixture readback."""
+        """Return one complete preset: HA storage for current lights, else fixture readback."""
+        if self.supports_stored_manual_presets():
+            bank = self._valid_bank(self._manual_presets.get(str(slot)))
+            return None if bank is None else list(bank.values())
         presets = self.values.get("native_manual_presets")
         channel_count = self._resolved_channel_count()
         if (
@@ -1883,7 +1896,7 @@ class Device:
         return [int(value) for value in presets[slot - 1]]
 
     def supports_manual_presets(self) -> bool:
-        """Return whether APK product and live transport evidence support P1-P4."""
+        """Return whether APK product and live transport evidence support lamp-resident P1-P4."""
         product = product_from_id(self.product_id)
         if product is not None and product.manual_preset_count != 4:
             return False
@@ -1898,26 +1911,41 @@ class Device:
             uuid.startswith(("facebd", "0000fff0")) for uuid in service_uuids
         )
 
+    def supports_stored_manual_presets(self) -> bool:
+        """Current lights have no lamp-resident P1-P4; the APK keeps them on the phone."""
+        if self.supports_manual_presets():
+            return False
+        product = product_from_id(self.product_id)
+        return (
+            (product is not None and product.manual_preset_count == 0)
+            or self._uses_wifi_protocol()
+            or self._uses_spp_protocol()
+        )
+
     def manual_preset_available(self, slot: int) -> bool:
-        """Return whether one classic preset has complete fixture readback."""
+        """Return whether one preset is complete and usable."""
         return 1 <= slot <= 4 and self._manual_preset_values(slot) is not None
 
     @serialized_device_command
     async def async_recall_manual_preset(self, slot: int) -> bool:
-        """Apply one fixture-resident classic P1-P4 preset as FluvalConnect does."""
+        """Apply one P1-P4 preset as FluvalConnect does."""
         if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= 4:
             self._set_diagnostic_error("invalid_manual_preset", "Manual preset slot must be between 1 and 4")
             return False
         if not await self._async_prepare_command():
             return False
-        if not self.supports_manual_presets():
-            self._set_diagnostic_error(
-                "unsupported_manual_preset",
-                "Fixture-resident manual presets are supported only by classic Fluval controllers",
-            )
+        stored = self.supports_stored_manual_presets()
+        if not stored and not self.supports_manual_presets():
+            self._set_diagnostic_error("unsupported_manual_preset", "This fixture does not support manual presets")
             return False
 
         preset = self._manual_preset_values(slot)
+        if preset is None and stored:
+            self._set_diagnostic_error(
+                "manual_preset_unavailable",
+                f"P{slot} has not been saved yet; set the channels in Manual mode and save it first",
+            )
+            return False
         if preset is None:
             await self.async_refresh_state()
             preset = self._manual_preset_values(slot)
@@ -1948,24 +1976,24 @@ class Device:
 
     @serialized_device_command
     async def async_save_manual_preset(self, slot: int) -> bool:
-        """Save the current classic channel state in fixture slot P1-P4."""
+        """Save the current channel state in slot P1-P4."""
         if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= 4:
             self._set_diagnostic_error("invalid_manual_preset", "Manual preset slot must be between 1 and 4")
             return False
         if not await self._async_prepare_command():
             return False
-        if not self.supports_manual_presets():
-            self._set_diagnostic_error(
-                "unsupported_manual_preset",
-                "Fixture-resident manual presets are supported only by classic Fluval controllers",
-            )
+        stored = self.supports_stored_manual_presets()
+        if not stored and not self.supports_manual_presets():
+            self._set_diagnostic_error("unsupported_manual_preset", "This fixture does not support manual presets")
             return False
         if self.values.get("mode") != "manual":
             self._set_diagnostic_error(
                 "manual_preset_requires_manual_mode",
-                "Select Manual mode before saving a fixture preset",
+                "Select Manual mode before saving a preset",
             )
             return False
+        if stored:
+            return await self._async_store_manual_preset(slot)
         if not await self._async_send_packet(protocol.old_save_manual_preset_packet(slot - 1)):
             return False
 
@@ -1987,6 +2015,33 @@ class Device:
                 "last_error": None,
             }
         )
+        return True
+
+    async def _async_store_manual_preset(self, slot: int) -> bool:
+        """Keep a current light's P1-P4 bank in HA storage, from a fresh Manual report."""
+        revisions = dict(self._control_readback_revision)
+        fresh = await self.async_refresh_state(manual=True) and self._fresh_manual_bank(revisions)
+        # During an effect the channel values are not the user's mix, and the
+        # pre-effect mix is unknown after a restart, so refuse rather than guess.
+        if self.values.get("effect"):
+            self._set_diagnostic_error(
+                "manual_preset_effect_running", "Stop the running effect before saving a manual preset"
+            )
+            return False
+        if not fresh:
+            self._set_diagnostic_error("manual_channels_unavailable", "Unable to read current Manual channels")
+            return False
+        self._manual_presets[str(slot)] = {
+            "mac": self.mac,
+            "product_id": self.product_id,
+            "spectrum_profile": self.spectrum_profile(),
+            "levels": self._channel_values(),
+        }
+        if self._manual_presets_save is not None:
+            await self._manual_presets_save(dict(self._manual_presets))
+        self.diagnostics.update({"status": "manual_preset_saved", "manual_preset_slot": slot, "last_error": None})
+        for handler in self.updates_component:
+            handler()
         return True
 
     @serialized_device_command

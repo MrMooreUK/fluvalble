@@ -51,7 +51,8 @@ def _products(
 # DeviceUtil's exact device-name table, extended with the current add-device
 # catalogue where that newer UI supersedes an older reused product name.
 # LightDeviceUtils.isOldLight() excludes only products 385, 386, 532, 545-548,
-# 563, and 564. ManFragment exposes all four P1-P4 slots only for that OLD path.
+# 563, and 564. ManFragment shows P1-P4 on every light: OLD ones keep them in the
+# lamp (manual_preset_count 4); for the others (0) the phone keeps them, as here.
 PRODUCTS: dict[int, FluvalProduct] = {
     **_products(
         {

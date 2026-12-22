@@ -318,10 +318,11 @@ The `fluvalble.set_channels` action uses neutral `channel_1` through
 depends on the product family. The device's Number entities show the exact APK
 label and are the clearest way to make individual adjustments.
 
-Classic fixtures also expose their four fixture-resident manual presets as
-**Manual preset P1** through **P4** scene entities. Activating a scene recalls
-the exact channel values read from that slot. Saving remains an explicit action
-because it overwrites the selected slot in the physical fixture.
+Lights expose four manual presets as **Manual preset P1** through **P4** scene
+entities. First-generation lights keep them in the lamp; newer lights keep them
+in Home Assistant, per light. Save one with the **Save manual preset** action
+while in Manual mode; activating the scene recalls it while the light is on. A
+slot that has never been saved stays unavailable.
 
 Supported fixtures also expose their onboard daylight-saving setting. See the
 [technical reference](docs/technical-reference.md) for controller limits,
@@ -338,7 +339,7 @@ After setup you'll see one device with entities like:
 | **Light** | Light | Power, brightness, colour, and supported native effects. |
 | **Numbers** | Product-specific channel names | Exact 0–100% control of each physical emitter: Red / Green / Blue / White for AquaSky, or the five APK-defined Plant or Marine channels. |
 | **Select** | Mode | Manual / Automatic / Professional. |
-| **Scenes** | Manual preset P1–P4 | Recalls one fixture-resident manual preset on classic controllers. |
+| **Scenes** | Manual preset P1–P4 | Recalls one saved manual preset (kept in the lamp on first-generation lights, in Home Assistant on newer ones). |
 | **Button** | Identify | Runs the fixture's native FluvalConnect Find command so the physical light identifies itself. |
 | **Binary sensor** | Reachable | Home Assistant still hears the fixture on a connectable Bluetooth route, or an active GATT session exists. |
 | **Sensors** | Signal strength / Source / Last seen | Bluetooth diagnostics. Last seen is the latest advertisement timestamp observed by Home Assistant; Source shows the active route's friendly name. |

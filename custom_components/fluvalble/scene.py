@@ -1,4 +1,4 @@
-"""Fixture-resident manual preset scenes for classic Fluval lights."""
+"""P1-P4 manual preset scenes: lamp-resident on classic lights, stored in HA on current ones."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ MANUAL_PRESET_SLOTS = range(1, 5)
 
 
 def create_entities(device: Device) -> list:
-    """Build the APK-defined P1-P4 scenes for a classic controller."""
-    if not device.supports_manual_presets():
+    """Build the APK-defined P1-P4 scenes."""
+    if not (device.supports_manual_presets() or device.supports_stored_manual_presets()):
         return []
     return [FluvalManualPresetScene(device, slot) for slot in MANUAL_PRESET_SLOTS]
 
@@ -28,7 +28,7 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up fixture-resident manual preset scenes."""
+    """Set up manual preset scenes."""
     runtime = require_entry_runtime_data(hass, config_entry)
     device = runtime.device
 
@@ -39,7 +39,7 @@ async def async_setup_entry(
 
 
 class FluvalManualPresetScene(FluvalEntity, Scene):
-    """Recall one fixture-resident classic P1-P4 preset."""
+    """Recall one P1-P4 preset."""
 
     _attr_icon = "mdi:palette-swatch"
 
@@ -48,7 +48,7 @@ class FluvalManualPresetScene(FluvalEntity, Scene):
         super().__init__(device, f"manual_preset_{slot}")
 
     def internal_update(self) -> None:
-        """Expose the scene only while its fixture readback can be applied."""
+        """Expose the scene only while its preset can be applied."""
         self._attr_available = (
             self.device.controls_available
             and bool(self.device.values.get("led_on_off"))

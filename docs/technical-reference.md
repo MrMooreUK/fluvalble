@@ -79,18 +79,25 @@ synchronization sends the Home Assistant host's UTC offset and Unix time using
 keys `101` and `102`; it does not alter the fixture's daylight-saving flag or
 apply another one-hour offset.
 
-## Classic manual presets
+## Manual presets P1-P4
 
-FluvalConnect exposes four fixture-resident P1-P4 presets only when its product
-routing identifies a controller as `LightType.OLD`. The integration mirrors
-that exact APK product boundary and does not expose these scenes on current
-FACEBD or FFF0/SPP controllers.
+FluvalConnect shows P1-P4 on every light. Controllers it routes as
+`LightType.OLD` keep the four presets in the lamp; for current FACEBD and
+FFF0/SPP controllers the app keeps them on the phone, and the integration keeps
+them in Home Assistant storage, per config entry, next to the last Manual bank.
 
-Each scene applies the channel array returned in the selected preset slot using
-the classic `6804` channel command. The fixture must be on and complete preset
-readback must be available. Saving is intentionally kept as the explicit
-**Save manual preset** action: it uses the APK's zero-based `6806` slot command
-and overwrites memory in the physical fixture.
+On classic controllers each scene applies the channel array returned in the
+selected preset slot using the classic `6804` channel command, and **Save manual
+preset** uses the APK's zero-based `6806` slot command, overwriting memory in the
+physical fixture.
+
+On current controllers saving reads a fresh Manual report first and is refused
+while an effect runs. Recall sends the normal all-channel command. A slot that
+was never saved has an unavailable scene (the app would send 100 % on every
+channel). Stored presets are ignored if the MAC, product or channel layout no
+longer matches, and are deleted with the config entry.
+
+Both kinds need Manual mode to save and the light on to recall.
 
 ## Bluetooth lifecycle and diagnostics
 

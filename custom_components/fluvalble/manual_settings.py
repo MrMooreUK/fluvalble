@@ -1,4 +1,4 @@
-"""Persist one confirmed HA Manual bank per config entry, independently of readback."""
+"""Persist the confirmed HA Manual bank and current-light P1-P4 banks per config entry."""
 
 import logging
 
@@ -30,17 +30,24 @@ async def async_manual_settings_storage(hass, entry):
         saved = None
 
     def attach(device):
+        # One document for both kinds of bank, so neither save drops the other.
+        data = dict(saved) if isinstance(saved, dict) else {}
+
         async def persist(levels):
-            data = {
-                "mac": device.mac,
-                "product_id": device.product_id,
-                "spectrum_profile": device.spectrum_profile(),
-                "levels": [levels[channel] for channel in device.numbers()],
-            }
+            data.update(
+                mac=device.mac,
+                product_id=device.product_id,
+                spectrum_profile=device.spectrum_profile(),
+                levels=[levels[channel] for channel in device.numbers()],
+            )
             # Debounced: rapid confirmed changes produce one disk write.
             store.async_delay_save(lambda: data, SAVE_DELAY)
 
-        device.configure_manual_settings(saved, persist)
+        async def persist_presets(presets):
+            data["presets"] = presets
+            store.async_delay_save(lambda: data, SAVE_DELAY)
+
+        device.configure_manual_settings(saved, persist, persist_presets)
 
     return attach
 

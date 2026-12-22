@@ -96,7 +96,7 @@ def test_create_entities_for_platforms():
     assert len(button.create_entities(device)) == 3
     assert len(binary_sensor.create_entities(device)) == 1
     assert len(light.create_entities(device)) == 1
-    assert scene.create_entities(device) == []
+    assert [entity.attr for entity in scene.create_entities(device)] == [f"manual_preset_{n}" for n in range(1, 5)]
     channel_entities = number.create_entities(device)
     assert [entity._attr_name for entity in channel_entities] == [
         "Red",

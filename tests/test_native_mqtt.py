@@ -845,6 +845,27 @@ async def test_native_controls_use_rgbw_channels_and_native_schedule_packets(bro
 
 
 @pytest.mark.asyncio
+async def test_native_manual_preset_saves_and_recalls_over_mqtt(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    saved_mix = {"channel_1": 11, "channel_2": 22, "channel_3": 33, "channel_4": 44}
+    try:
+        assert await d.async_set_channels(saved_mix)
+        assert await d.async_save_manual_preset(2)
+        assert await d.async_set_channels(dict.fromkeys(saved_mix, 90))
+        broker.async_publish.reset_mock()
+        assert await d.async_recall_manual_preset(2)
+        expected = protocol.wifi_all_zone_packet(list(saved_mix.values())).hex()
+        assert any(expected in c.args[2] for c in broker.async_publish.await_args_list)
+        assert [d.values[c] for c in saved_mix] == list(saved_mix.values())
+    finally:
+        await d.client.stop()
+
+
+@pytest.mark.asyncio
 async def test_publish_timeout_returns_command_failure(broker):
     c = client()
     assert await c.ensure_connected()
