@@ -2802,7 +2802,7 @@ class Device:
         the mode and every channel, effect also for the effect status.
         """
         # Reading must not stop a preview.
-        async with self.command_transaction(stop_preview=False):
+        async with self.command_transaction(supersede_transition=False, stop_preview=False):
             return await self._async_refresh_state(schedule, modes, manual, effect)
 
     async def _async_refresh_state(

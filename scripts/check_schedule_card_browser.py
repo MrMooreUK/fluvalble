@@ -219,6 +219,13 @@ async def main():
                 "shown": {"hour": 22, "minute": 0},
                 "message": "The light did not confirm the change. The card now shows what the light has stored; check it.",
             }, unconfirmed
+            # A card that leaves the page stops its preview clock, and offers Preview again when it is put back.
+            assert await page.evaluate("""() => {
+                card.previewTimer=setInterval(()=>{},1e6);card.render();
+                const stop=Boolean(card.shadowRoot.querySelector('.bar .active')),next=card.nextSibling;
+                card.remove();document.body.insertBefore(card,next);
+                return [stop,card.previewTimer,Boolean(card.shadowRoot.querySelector('.bar .active'))];
+            }""") == [True, None, False]
             # The popup of the light entity is this card, also when a second integration shares the device.
             await page.evaluate("""() => {
                 const home=document.body.appendChild(document.createElement('home-assistant'));

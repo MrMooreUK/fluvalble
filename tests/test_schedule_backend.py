@@ -1566,7 +1566,8 @@ def test_a_refused_preview_leaves_the_preview_running(transport):
     asyncio.run(run())
 
 
-def test_a_refused_preview_does_not_interrupt_a_transition():
+@pytest.mark.parametrize("what", ["refused preview", "read"])
+def test_a_refused_preview_or_a_read_does_not_interrupt_a_transition(what):
     async def run():
         device = _storing_device("facebd", mode=0)
         device.client.state.update({104: True, 109: 0, 110: 20, 111: 20, 112: 20, 113: 20})
@@ -1580,8 +1581,11 @@ def test_a_refused_preview_does_not_interrupt_a_transition():
         with patch("custom_components.fluvalble.core.device.asyncio.sleep", hold):
             ramp = asyncio.create_task(device.async_set_channels({"channel_1": 75}, transition=120))
             await waiting.wait()
-            with pytest.raises(ValueError, match="Automatic or Professional"):
-                await device.async_start_preview()
+            if what == "read":
+                assert await device.async_refresh_state()
+            else:
+                with pytest.raises(ValueError, match="Automatic or Professional"):
+                    await device.async_start_preview()
             go.set()
             assert await ramp
         assert device.values["channel_1"] == 75 and device.diagnostics["status"] != "transition_interrupted"

@@ -228,7 +228,8 @@ class FluvalScheduleColours extends HTMLElement {
   closeDialogs(){for(const dialog of [...this.dialogs].reverse())dialog.close();}
   // A dial that is about to be removed gives up its change: the light may have moved on, and nothing may be sent for it.
   drop(root){if(root.contains(this.adjusting)){clearTimeout(this.keyTimer);this.adjusting=null;}}
-  disconnectedCallback(){this.closeDialogs();}
+  // The card can be put back, when a dashboard rearranges itself for example: it must not still offer Stop then.
+  disconnectedCallback(){this.endPreview();this.closeDialogs();this.render();}
   static getConfigElement(){return document.createElement('fluval-schedule-colours-editor');}
   static getStubConfig(){return {type:'custom:fluval-schedule-colours'};}
   getCardSize(){return 10;}

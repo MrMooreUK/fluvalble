@@ -1147,9 +1147,11 @@ async def test_stop_preview_reaches_the_light_after_a_missed_reply(broker):
         broker.async_publish.side_effect = answer
         assert await d.async_stop_preview()
         assert broker.state[119] == 1439
-        broker.async_publish.reset_mock()
+        # Nothing is due any more, so a second stop sends no stop packet. The clock sync that
+        # follows the reconnect may still publish meanwhile; on Python 3.11 it does.
+        del broker.state[119]
         assert await d.async_stop_preview()
-        broker.async_publish.assert_not_awaited()
+        assert 119 not in broker.state
     finally:
         await d.client.stop()
 
