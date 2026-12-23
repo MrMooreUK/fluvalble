@@ -167,7 +167,7 @@ def _refuse_bad_input(device, kind, value, baseline):
     first_generation = product.manual_preset_count > 0
     if kind == "effects":
         names = [name for name in device.effect_list() if name != EFFECT_NONE]
-        # Only AquaSky 3.0 may store seven; its firmware decides (AutoFragment 377-389).
+        # Only AquaSky 3.0 may store seven; its firmware decides.
         limit = 7 if device.product_id == 532 else 1
         effect_schedule(value, [], transport="facebd", limit=limit, effects=dict.fromkeys(names, 0))
     else:

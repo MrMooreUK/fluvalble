@@ -1236,7 +1236,7 @@ class Device:
         return classic_effect_list() if self.supports_classic_effects() or self.supports_facebd_effects() else []
 
     def effect_window_limit(self) -> int:
-        """Return how many timed effects this light stores (FluvalConnect AutoFragment 377-389)."""
+        """Return how many timed effects this light stores (for fixture compatibility)."""
         if not self.effect_list():
             return 0
         return 7 if self._uses_wifi_protocol() and int(self.firmware_version or 0) > 6 else 1

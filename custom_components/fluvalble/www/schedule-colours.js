@@ -150,7 +150,7 @@ class FluvalScheduleColours extends HTMLElement {
   renderLibrary(body){
     const kind=this.mode,draft=this.draft[kind];let loaded='',saved=false;
     const select=this.input(body,'select','Load a schedule');select.add(new Option('Choose…',''));
-    for(const [group,label] of [['saved','Saved'],['factory','Fluval presets']]){
+    for(const [group,label] of [['saved','Saved'],['factory','Built-in presets']]){
       const entries=Object.entries(this.library[group][kind]);if(!entries.length)continue;
       const options=element(select,'optgroup');options.label=label;
       for(const [name,schedule] of entries){

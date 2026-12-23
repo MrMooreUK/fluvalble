@@ -1,4 +1,4 @@
-"""FluvalConnect's ready-made schedules and the ones a user saved by name."""
+"""Built-in schedule presets and the ones a user saved by name."""
 
 import asyncio
 from copy import deepcopy
