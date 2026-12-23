@@ -1717,18 +1717,24 @@ class Device:
             single_channel=single_channel,
         )
         if ok:
-            self.effect_off_mix = None
+            mark = self._level_mark
             if remember_manual and self._manual_settings_save is not None:
-                await self._async_remember_manual(targets, self._level_mark)
+                await self._async_remember_manual(targets, mark)
+            # An effect the light reports after the levels left did not stop; its mix is still owed.
+            ok = not self._effect_reported_since(mark)
+            if ok or not any(targets.values()):
+                self.effect_off_mix = None  # an explicit all-zero request must not be undone by the next On
             # Physical channel values are authoritative. Forget any cached RGB
             # request and refresh both exact sliders and the light's best-fit
             # display state without writing that approximation back.
             self.clear_commanded_light()
-            if effect_active:
+            if not ok:
+                self._set_diagnostic_error("effect_still_active", "The light still reports an effect")
+            elif effect_active:
                 self._clear_effect_state()
             for handler in self.updates_component:
                 handler()
-            if restore_mode_on_zero and not any(targets.values()):
+            if ok and restore_mode_on_zero and not any(targets.values()):
                 self._schedule_channel_mode_restore()
         return ok
 
@@ -1744,6 +1750,9 @@ class Device:
         return self.values.get("mode") == "manual" and all(
             self._control_readback_revision[key] > revisions.get(key, 0) for key in ("mode", *self.numbers())
         )
+
+    def _effect_reported_since(self, revisions: dict[str, int]) -> bool:
+        return bool(self.values.get("effect")) and self._effect_readback_revision > revisions.get("effect", 0)
 
     def _manual_identity(self) -> tuple[Any, ...]:
         return (self.mac.upper(), self.product_id, self.spectrum_profile(), tuple(self.numbers()))
@@ -1817,6 +1826,7 @@ class Device:
         def confirmed():
             return (
                 revisions.get("losses", self.connection_losses) == self.connection_losses
+                and not self._effect_reported_since(revisions)
                 and self.values.get("mode") == "manual"
                 and self._control_readback_revision["mode"] > revisions.get("mode", 0)
                 and all(
@@ -1827,7 +1837,8 @@ class Device:
             )
 
         if not confirmed():
-            if not await self.async_refresh_state():
+            # One reply must bring the mode and every level: parts of two reports do not add up to one state.
+            if not await self.async_refresh_state(manual=True):
                 return False
         return confirmed()
 
@@ -3086,7 +3097,7 @@ class Device:
             for index in range(len(channels), 5):
                 self.values[f"channel_{index + 1}"] = 0
             # A lit mix without an effect is newer than any mix remembered for one.
-            if not decoded["effect_id"] and any(channels):
+            if not decoded["effect_id"] and decoded["power"] and any(channels):
                 self._effect_restore_channels = self.effect_off_mix = None
             elif not self.effect_off_mix:
                 self._keep_effect_mix(static_mix)  # an effect started in the app

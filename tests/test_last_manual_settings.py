@@ -136,7 +136,7 @@ def test_unverified_write_requires_fresh_complete_report_before_saving():
         device.configure_manual_settings(None, persist)
         device._async_send_packet = AsyncMock(return_value=True)
 
-        async def refresh():
+        async def refresh(**_):
             report(device, "spp", [45] * 5)
             return True
 

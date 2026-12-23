@@ -610,8 +610,8 @@ async def test_reports_from_two_connections_do_not_confirm_a_level_write_togethe
     part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50})
     if lost:
         device.set_connected(False)
-    device.async_refresh_state = AsyncMock(side_effect=lambda: part({7: 50, 14: 0}))
-    # On one connection the parts add up; read again after a loss, the light must report every level itself.
+    device.async_refresh_state = AsyncMock(side_effect=lambda **_: part({7: 50, 14: 0}))
+    # Reports from before a loss never count towards the levels read after it.
     assert await device._async_confirm_manual(dict.fromkeys(device.numbers(), 50), mark) is not lost
 
 
@@ -691,7 +691,8 @@ async def test_the_mix_is_kept_until_the_light_is_on_without_an_effect(reported)
 
 
 @pytest.mark.asyncio
-async def test_the_mix_is_kept_when_the_light_reports_an_effect_while_it_is_written():
+@pytest.mark.parametrize("effect", [9, 0])
+async def test_the_mix_is_kept_when_the_light_reports_an_effect_or_off_while_it_is_written(effect):
     from tests.test_entities import _classic_manual_state
 
     levels = [20, 40, 60, 80]
@@ -704,14 +705,196 @@ async def test_the_mix_is_kept_when_the_light_reports_an_effect_while_it_is_writ
 
     def write(_uuid, packet):
         sent.append(packet.hex())
-        if len(sent) == 2:  # the mix: the light shows an effect at these levels instead
-            assert client._dispatch_update(_classic_manual_state(9, levels))
+        if len(sent) == 2:  # the mix: the light shows an effect, or itself off, at these levels instead
+            assert client._dispatch_update(_classic_manual_state(effect, levels, power=bool(effect)))
 
     client._write_packet.side_effect = write
     await light.async_turn_on()
     assert sent == [protocol.old_switch_packet(True).hex(), protocol.old_all_zone_packet(levels).hex()]
+    assert device.values["effect"] == ("Full moon" if effect else None)
+    assert device.effect_off_mix == dict(zip(device.numbers(), levels))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", [[20, 40, 60, 80], [0, 0, 0, 0]])
+async def test_an_effect_the_light_still_reports_after_a_stop_is_not_hidden(read):
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    client.request_state = type(client).request_state.__get__(client)
+    persist = AsyncMock()
+    device.configure_manual_settings(device.stored_bank(dict.fromkeys(device.numbers(), 70)), persist)
+    assert client._dispatch_update(_classic_manual_state(0, levels))
+    assert await device.async_set_effect("Full moon")
+    assert client._dispatch_update(_classic_manual_state(9, [0] * 4))
+    sent = []
+
+    def write(_uuid, packet):
+        sent.append(packet.hex())
+        if packet == protocol.old_read_params_packet():
+            assert client._dispatch_update(_classic_manual_state(9, read))
+
+    client._write_packet.side_effect = write
+    assert not await device.async_stop_effect()
     assert device.values["effect"] == "Full moon"
     assert device.effect_off_mix == dict(zip(device.numbers(), levels))
+    assert list(device._last_manual_settings.values()) == [70] * 4
+    persist.assert_not_awaited()
+    sent.clear()
+    await light.async_turn_off()
+    assert sent[0] == protocol.old_all_zone_packet([0] * 4).hex()  # Off still ends the effect first
+
+
+def _spp_link(levels):
+    """A 545 on a fake link, its fields, and a second link for a reconnect."""
+    from custom_components.fluvalble.core.device import Device
+    from tests.test_client import _FakeGattClient, _plant_pro_characteristics
+
+    device = Device("test", config_data={"mac": "AA:BB:CC:DD:EE:FF", "product_id": 545})
+    client = device.client = _make_client()
+    client.ping = MagicMock()
+    device._async_ensure_client = AsyncMock(return_value=True)
+    client.update_callback = device.decode_update_packet
+    client.status_callback = device.set_connected
+    client.state_validator = device._initial_state_complete
+    old = client.client = _FakeGattClient(_plant_pro_characteristics())
+    new = _FakeGattClient(_plant_pro_characteristics())
+    new.start_notify = AsyncMock()
+    fields = {1: 0, 2: True, **dict(zip((3, 4, 5, 6, 7), levels)), 14: 0}
+
+    def notify(reply, size=10**6):
+        data = b"\xd2" + protocol.cbor_map(reply)
+        for start in range(0, len(data), size):
+            client.notify_callback(None, bytearray(data[start : start + size]))
+
+    return device, client, old, new, fields, notify
+
+
+def _spp_timing(new):
+    from custom_components.fluvalble.core import client as client_module
+
+    return (
+        patch.object(client_module, "establish_connection", AsyncMock(return_value=new)),
+        patch.object(client_module, "INITIAL_STATE_TIMEOUT", 0.04),
+        patch.object(client_module, "STATE_NOTIFY_TIMEOUT", 0.04),
+        patch.object(client_module, "POST_WRITE_STATE_DELAY", 0.01),
+    )
+
+
+@pytest.mark.asyncio
+async def test_plain_off_is_sent_after_a_dropped_report_when_the_read_stays_incomplete():
+    device, client, old, new, fields, notify = _spp_link([20, 40, 50, 60, 80])
+    fields.update({2: False, 11: bytes(5)})
+    await client._resolve_characteristics()
+    device.set_connected(True)
+    sets = []
+
+    def write(_uuid, data, _response):
+        if data == protocol.SPP_READ_PARAMS_PACKET:
+            notify({1: 0, 2: True} if fields[2] else fields, 20)
+            return
+        change = protocol.decode_cbor_update(data)
+        sets.append(change)
+        if change == {2: True}:
+            client.notify_callback(None, bytearray(early[20:]))  # the rest of a report begun before On: dropped
+        fields.update(change)
+        notify(fields, 20)
+
+    old.on_write = write
+    a, b, c, d = _spp_timing(new)
+    with a, b, c, d:
+        assert await client.ensure_connected()
+        early = b"\xd2" + protocol.cbor_map(fields)
+        client.notify_callback(None, bytearray(early[:20]))
+        assert await device.async_set_switch("led_on_off", True)
+        assert not client.state_current
+        assert await device.async_set_switch("led_on_off", False)
+    assert sets == [{2: True}, {2: False}] and old.is_connected and client.client is old
+    assert not client.state_current  # a command that checks what the light reported still waits for a full read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["save", "restore"])
+@pytest.mark.parametrize("closed", ["during the write", "silently, at the read"])
+async def test_levels_are_not_confirmed_by_reports_from_around_a_lost_connection(command, closed):
+    device, client, old, new, fields, notify = _spp_link([10] * 5)
+    await client._resolve_characteristics()
+    client._session_initialized = True
+    device.set_connected(True)
+    notify(fields)
+    persist = AsyncMock()
+    kept = 50 if command == "restore" else 80
+    device.configure_manual_settings(device.stored_bank(dict.fromkeys(device.numbers(), kept)), persist)
+    asked = {i: 50 for i in (3, 4, 5, 6, 7)}
+
+    def write(_uuid, data, _response):
+        if data == protocol.SPP_READ_PARAMS_PACKET:
+            if client.client is old and closed.startswith("silently") and wrote:
+                notify({**fields, **asked})  # the light never held these levels after this
+                old.is_connected = False
+            elif client.client is old:
+                notify(fields)
+            elif not client.state_current:
+                notify({**fields, 1: 1, **asked})  # set-up on the new link: Automatic, at the asked levels
+            else:
+                notify({1: 0, 2: True})
+                asyncio.get_running_loop().call_later(0.005, notify, {i: fields[i] for i in (3, 4, 5, 6, 7, 14)})
+            return
+        if protocol.decode_cbor_update(data) == {2: True}:
+            notify(fields)
+            return
+        wrote.append(data)  # the level write, which the light ignores
+        if closed == "during the write":
+            old.is_connected = False
+            client._on_disconnected(old)
+
+    wrote: list[bytes] = []
+    old.on_write = new.on_write = write
+    a, b, c, d = _spp_timing(new)
+    with a, b, c, d:
+        if command == "restore":
+            assert not await device.async_restore_last_manual_settings()
+        else:
+            assert await device.async_set_channels(dict.fromkeys(device.numbers(), 50))
+        await asyncio.sleep(0.01)
+    assert wrote and device.connection_losses == 1
+    assert list(device._last_manual_settings.values()) == [kept] * 5
+    persist.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_set_up_fails_when_its_connection_was_replaced_before_it_ended():
+    from custom_components.fluvalble.core import client as client_module
+    from custom_components.fluvalble.core.device import Device
+    from tests.test_client import _facebd_characteristics, _FakeGattClient
+
+    device = Device("test", config_data={"mac": "AA:BB:CC:DD:EE:FF", "product_id": 532})
+    client = device.client = _make_client()
+    client.ping = MagicMock()
+    client.update_callback = device.decode_update_packet
+    client.status_callback = device.set_connected
+    client.state_validator = device._initial_state_complete
+    client.ready_callback = device._async_on_client_ready
+    client.state_ready_callback = device._async_on_client_state_ready
+    old = client.client = _FakeGattClient(_facebd_characteristics(), protocol.cbor_map({101: 120, 103: 1, 104: True}))
+    new = _FakeGattClient(_facebd_characteristics(), protocol.cbor_map({101: 120, 103: 0, 104: True}))
+    new.start_notify = AsyncMock()
+    await client._resolve_characteristics()
+    device.set_connected(True)
+
+    def find():
+        if client.client is old and device._offset_reported:
+            old.is_connected = False  # lost before the timezone is written; the light is in Manual by now
+        return None
+
+    device._async_find_device = AsyncMock(side_effect=find)
+    with patch.object(client_module, "establish_connection", AsyncMock(return_value=new)):
+        with pytest.raises(ValueError):
+            await device.async_start_preview("automatic")
+    assert not client.state_current and not device.preview_running
 
 
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():

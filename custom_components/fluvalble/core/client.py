@@ -149,7 +149,7 @@ class Client:
         self._frame_predates_read = False
         self._frame_predates_send = False
         self._sessions_ended = 0
-        self._reports_dropped = 0
+        self._state_stale = False  # a report was dropped since the light's state was read
         self.last_error: str | None = None
         self.last_write_targets: list[str] = []
         self.last_write_verified = False
@@ -454,7 +454,12 @@ class Client:
     @property
     def state_current(self) -> bool:
         """Whether the light's state was read on the connection that is open now, and no report was dropped since."""
-        return self._session_initialized and self.client is not None and bool(self.client.is_connected)
+        return (
+            self._session_initialized
+            and not self._state_stale
+            and self.client is not None
+            and bool(self.client.is_connected)
+        )
 
     def _dispatch_update(self, data: bytes, *, stale: bool = False) -> bool:
         """Decode an update and signal waiters only for valid state packets; a stale one is not applied."""
@@ -489,6 +494,7 @@ class Client:
         if updated:
             if not self.raw_facebd and self._classic_read_sent and data[:2] == protocol.OLD_READ_PARAMS:
                 self._session_initialized = True
+                self._state_stale = False  # a first-generation report is the whole state
             self._state_update_event.set()
             self._state_fragment_event.set()
         return updated
@@ -504,8 +510,7 @@ class Client:
         if stale:
             self._dispatch_update(data, stale=True)
             # What it said beyond that command is lost: the state is read again before anything relies on it.
-            self._reports_dropped += 1
-            self._session_initialized = False
+            self._state_stale = True
             return
         self._dispatch_update(data)
         if early and self._read_restart is not None:
@@ -622,11 +627,12 @@ class Client:
                 return False
             if not current_client.is_connected:
                 return False
-            if self._session_initialized:
+            resolved = self._session_initialized
+            if resolved and not self._state_stale:
                 return True
 
             classic = not self.raw_facebd and self.command_write_uuid in LEGACY_COMMAND_WRITE_UUIDS
-            if not classic or not self._classic_primed:
+            if not resolved and (not classic or not self._classic_primed):
                 if self.wake_read_uuid:
                     with contextlib.suppress(BleakError):
                         await current_client.read_gatt_char(self.wake_read_uuid)
@@ -663,10 +669,10 @@ class Client:
             # Startup can cross a busy BLE proxy. Keep normal verification
             # short, but allow a separate initialization budget and one retry.
             read_ok = False
-            for attempt in range(2):
+            for attempt in range(1 if resolved else 2):
                 try:
                     read_ok = await self.request_state(
-                        timeout=INITIAL_STATE_TIMEOUT,
+                        timeout=None if resolved else INITIAL_STATE_TIMEOUT,
                         state_validator=self.state_validator if self.raw_facebd else None,
                     )
                 except (TimeoutError, BleakError) as err:
@@ -677,16 +683,24 @@ class Client:
                     break
                 if not self.client.is_connected:
                     break
+            if resolved:
+                # Only the state was out of date. A command that checks nothing goes on a working link without it;
+                # one that checks is refused until a read succeeds.
+                self._state_stale = not read_ok
+                return True
             if not read_ok:
                 self.last_error = "Initial fixture state was not received"
                 return False
 
-            dropped = self._reports_dropped
+            # A report dropped from here on leaves the state to be read again by the next command.
+            self._state_stale = False
             if self.state_ready_callback and not classic:
                 await self.state_ready_callback(dict(self._observed_state))
+                if self.client is not client or not self.client.is_connected:
+                    # The connection was replaced meanwhile; what was read says nothing about the new one.
+                    return False
 
-            # A report dropped since the read leaves the state to be read again by the next command.
-            self._session_initialized = self._reports_dropped == dropped
+            self._session_initialized = True
             return True
 
     def send(self, data: bytes):
@@ -892,8 +906,11 @@ class Client:
             if not complete() and self.spp_transport:
                 # The first part of the next reply cannot be told from more of a reply that was cut short.
                 self.raw_receive_buffer = b""
+            if not client.is_connected:
+                # Closed without its callback: count the loss now, before what it reported is relied on.
+                await self._safe_disconnect(expected_client=client)
             # What a connection reported before it was lost does not answer for the light now.
-            return complete() and self._sessions_ended == session and bool(client.is_connected)
+            return complete() and self._sessions_ended == session
         finally:
             if self._read_restart is start:
                 self._read_restart = None
