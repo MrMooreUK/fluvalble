@@ -45,3 +45,33 @@ def test_logos_have_spec_shortest_side(name):
         pytest.skip(f"{name} not shipped")
     low, high = (256, 512) if "@2x" in name else (128, 256)
     assert low <= min(_png_size(path)) <= high
+
+
+def _png_color(path: Path) -> tuple[int, int]:
+    header = path.read_bytes()[:26]
+    return header[24], header[25]  # bit depth, colour type
+
+
+@pytest.mark.parametrize("name", sorted(n for n in ALLOWED if "icon" in n or "logo" in n))
+def test_brand_images_are_rgba(name):
+    path = BRAND / name
+    if not path.exists():
+        pytest.skip(f"{name} not shipped")
+    assert _png_color(path) == (8, 6), f"{name} must be 8-bit RGBA"
+
+
+@pytest.mark.parametrize("name", ["icon.png", "icon@2x.png"])
+def test_icon_corners_are_transparent(name):
+    image_module = pytest.importorskip("PIL.Image")
+    image = image_module.open(BRAND / name).convert("RGBA")
+    width, height = image.size
+    for corner in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)):
+        assert image.getpixel(corner)[3] == 0, f"{name} corner {corner} is not transparent"
+    assert image.getpixel((width // 2, height // 2))[3] == 255
+
+
+def test_readme_banner_and_master_sizes():
+    root = BRAND.parent.parent.parent
+    assert _png_size(root / "images" / "logo.png") == (1120, 360)
+    assert _png_size(root / "images" / "icon.png") == (512, 512)
+    assert _png_size(root / "images" / "brand-icon-source.png") == (1024, 1024)
