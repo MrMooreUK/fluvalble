@@ -38,7 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Editing a first-generation Auto schedule whose night shutoff is switched off
   no longer drops the stored shutoff settings.
 - Read timed effects from FFF0/SPP lights at every length the light sends.
-- Recognise AquaSky 3.0 (532) lights whose advertisement is shifted.
+- Recognise AquaSky 3.0 (532) lights whose advertisement is shifted. Experimental:
+  no such advertisement from a real light is on record.
 - First-generation lights keep your colour mix through an Off during an effect,
   instead of coming back at 100 % neutral. This also works when Home Assistant
   restarts in between, or when the effect was started from Automatic. An effect is

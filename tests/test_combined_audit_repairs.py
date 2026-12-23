@@ -850,6 +850,70 @@ async def test_a_report_dropped_by_the_mode_or_on_packet_does_not_narrow_a_reque
     assert sent[1:] == [protocol.spp_all_zone_packet([30, 10, 10, 10, 10])]
 
 
+@pytest.mark.asyncio
+async def test_a_first_generation_request_for_one_level_is_refused_when_its_on_packet_dropped_a_report():
+    device = make_device(328, "classic")
+    device.client = SimpleNamespace(state_stale=False, last_error=None, command_write_uuid=None)
+    report(device, "classic", [10] * 4)
+    device.values["led_on_off"] = False
+    sent = []
+
+    async def send(packet, **_):
+        sent.append(packet)
+        device.client.state_stale = True  # the light's report straddled this packet
+        return True
+
+    device._async_send_packet = send
+    # The packet carries every level, and three of them would come from before the dropped report.
+    assert not await device.async_set_channels({"channel_1": 30})
+    assert sent == [protocol.old_switch_packet(True)]
+    assert "lost track" in device.diagnostics["last_error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["all levels to zero", "levels during an effect", "Off during an effect, then On"])
+async def test_a_level_packet_answered_with_the_state_from_before_it_is_read_again(command):
+    from tests.test_entities import _classic_manual_state
+
+    device, client, _ = _classic_power_fixture(328)
+    client._session_initialized = True
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    client.request_state = type(client).request_state.__get__(client)
+    # Stopping an effect writes the levels the light already holds, so only the effect differs.
+    before = [70 if command == "levels during an effect" else 50] * 4
+    light = {"effect": 9 if "effect" in command else 0, "levels": before, "power": True}
+
+    def tell():
+        assert client._dispatch_update(_classic_manual_state(light["effect"], light["levels"], power=light["power"]))
+
+    def write(_uuid, packet):
+        if packet == protocol.old_read_params_packet():
+            tell()
+        elif packet[:2] == b"\x68\x04":
+            tell()  # the state from before this packet
+            light.update(effect=0, levels=[int.from_bytes(packet[i : i + 2], "big") // 10 for i in (2, 4, 6, 8)])
+        elif packet in (protocol.old_switch_packet(True), protocol.old_switch_packet(False)):
+            light["power"] = packet == protocol.old_switch_packet(True)
+
+    client._write_packet.side_effect = write
+    tell()
+    if command == "all levels to zero":
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 0))
+        assert device._channel_values() == [0] * 4
+        return
+    if command == "levels during an effect":
+        # The old answer still names the effect these levels ended.
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 70))
+        assert device._channel_values() == [70] * 4 and not device.values["effect"]
+        return
+    device.effect_off_mix = dict.fromkeys(device.numbers(), 40)
+    assert await device.async_set_switch("led_on_off", False)
+    assert device._channel_values() == [0] * 4
+    assert await device.async_set_switch("led_on_off", True)
+    assert light == {"effect": 0, "levels": [40] * 4, "power": True}
+    assert device._channel_values() == [40] * 4 and device.effect_off_mix is None
+
+
 def _spp_link(levels):
     """A 545 on a fake link, its fields, and a second link for a reconnect."""
     from custom_components.fluvalble.core.device import Device
@@ -1743,6 +1807,7 @@ async def test_preset_scenes_appear_for_a_light_first_heard_and_identified_after
     monkeypatch.setattr(integration.bluetooth, "async_register_callback", listen)
 
     assert await integration.async_setup_entry(hass, entry)
+    integration._stop_preview_with_home_assistant.assert_called_once()
     heard = listen.call_args.args[1]
     ble = SimpleNamespace(name="Fluval Mesh_ABCD", address=address, details={})
     info = SimpleNamespace(

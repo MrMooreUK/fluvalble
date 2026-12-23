@@ -810,8 +810,10 @@ async def test_entry_setup_reload_unload_has_no_ble_registration(broker, monkeyp
         options={"transport": "local_mqtt"},
         runtime_data=None,
     )
+    forget = MagicMock()
     hass = SimpleNamespace(
         data={},
+        bus=SimpleNamespace(async_listen_once=MagicMock(return_value=forget)),
         async_create_background_task=create_background_task,
         config_entries=SimpleNamespace(
             async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True)
@@ -826,7 +828,10 @@ async def test_entry_setup_reload_unload_has_no_ble_registration(broker, monkeyp
     assert await integration.async_setup_entry(hass, entry)
     first = entry.runtime_data.device.client
     attach.assert_called_once()
+    # A preview must not outlive Home Assistant, and an unloaded entry must not keep listening.
+    assert hass.bus.async_listen_once.call_args.args[0] == "homeassistant_stop"
     assert await integration.async_unload_entry(hass, entry)
+    forget.assert_called_once()
     assert first._stopping and not first._unsubscribers and first._monitor is None
     assert await integration.async_setup_entry(hass, entry)
     assert entry.runtime_data.device.client is not first

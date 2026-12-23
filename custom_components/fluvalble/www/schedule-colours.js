@@ -243,6 +243,7 @@ class FluvalScheduleColours extends HTMLElement {
     element(body,'p','note',limit>1?'The light stores up to '+limit+' timed effects, with each weekday in one of them only.':'The light stores one timed effect. It can be switched off, not deleted.');
   }
   updateFooter(){
+    const select=this.shadowRoot.querySelector('[data-key="Load a schedule"]');if(select?.value&&!same(this.draft[this.mode],select.selectedOptions[0].schedule))select.value='';
     const footer=this.shadowRoot.querySelector('footer'),dirty=this.isDirty();footer.innerHTML='';
     element(footer,'span','status'+(dirty?' dirty':''),this.busy?'Working…':dirty?'Unsaved changes':this.fixture?'Read from fixture':'Not loaded');
     this.button(footer,'Reload',()=>this.load(true,true),!this.entry);

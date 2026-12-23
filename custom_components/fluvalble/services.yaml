@@ -126,7 +126,7 @@ preview_native_schedule:
 
 stop_preview:
   name: Stop preview
-  description: Stop a running schedule preview.
+  description: Stop a running schedule preview. Experimental, not yet tried on a light.
   fields:
     device_id:
       name: Light

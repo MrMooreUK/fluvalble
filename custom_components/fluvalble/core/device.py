@@ -1729,6 +1729,10 @@ class Device:
         )
         if ok:
             mark = self._level_mark
+            if self._effect_reported_since(mark):
+                # The same old answer can still name the effect these levels ended.
+                with contextlib.suppress(TimeoutError, BleakError):
+                    await self.async_refresh_state(manual=True, effect=True)
             confirmed = True
             if confirm_manual:
                 try:
@@ -1737,6 +1741,7 @@ class Device:
                     confirmed = False
             elif remember_manual and self._manual_settings_save is not None:
                 await self._async_remember_manual(targets, mark)
+            await self._async_reread_levels(targets)
             # An effect the light reports after the levels left did not stop; its mix is still owed.
             ok = not self._effect_reported_since(mark)
             # Physical channel values are authoritative. Forget any cached RGB
@@ -1863,6 +1868,15 @@ class Device:
             and not self._effect_reported_since(revisions)
             and all(self.values.get(channel) == value for channel, value in expected.items())
         )
+
+    async def _async_reread_levels(self, sent, always: bool = False) -> None:
+        """Read again when the levels held are not the ones sent.
+
+        First-generation lights can answer a level packet with their state from before it.
+        """
+        if always or any(self.values.get(channel) != value for channel, value in sent.items()):
+            with contextlib.suppress(TimeoutError, BleakError):
+                await self.async_refresh_state(manual=True)
 
     async def _async_remember_manual(self, expected, revisions) -> None:
         """Retain only a fully confirmed user-commanded bank."""
@@ -1991,6 +2005,11 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+                # This packet carries every level; the On packet can drop a report, and the rest came from the cache.
+                if not whole and self._state_stale():
+                    restore_channels()
+                    self._set_diagnostic_error("write_failed", LOST_TRACK)
+                    return False
             written = self._mark_send()
             ok = await self._async_send_packet(protocol.old_all_zone_packet(channel_values))
             channels_written = ok
@@ -2109,6 +2128,7 @@ class Device:
 
     async def _async_set_switch_prepared(self, attr: str, value: bool) -> bool:
         effect_cleared = True
+        zeroed = False
         if (
             attr == "led_on_off"
             and not value
@@ -2122,6 +2142,7 @@ class Device:
             # Still attempt Off if the preceding channel write fails.
             revisions = self._mark_send()
             effect_cleared = await self._async_send_packet(protocol.old_all_zone_packet([0] * len(self.numbers())))
+            zeroed = effect_cleared
             if effect_cleared:
                 for channel in self.numbers():
                     if self._control_readback_revision[channel] == revisions[channel]:
@@ -2141,6 +2162,8 @@ class Device:
             return False
         if self._control_readback_revision.get(attr, 0) == sent.get(attr, 0):
             self.values[attr] = value
+        if zeroed:
+            await self._async_reread_levels(dict.fromkeys(self.numbers(), 0))
         if attr == "led_on_off" and not self.values[attr] and self.values.get("effect"):
             self._clear_effect_state()
         if attr == "led_on_off" and self.uses_classic_scheduled_state():
@@ -2175,6 +2198,8 @@ class Device:
         for channel in self.numbers():
             if self._control_readback_revision[channel] == revisions[channel]:
                 self.values[channel] = mix[channel]
+        # Its answer to this packet can come late and be the dark state from before it.
+        await self._async_reread_levels(mix, always=True)
         # A light that reports itself dark, off or running an effect gets the mix at the next On.
         if self._on_in_manual_without_effect() and any(self._channel_values()):
             self.effect_off_mix = None
