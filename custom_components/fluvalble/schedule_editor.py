@@ -143,9 +143,10 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
             return False
 
         before = normalize(device.values.get(key))
-        # A real first-generation light (307) took no notice of about one packet in eight: when the
-        # light still reports exactly what it stored before, the same packet is sent once more.
-        for _attempt in range(2):
+        # A real first-generation light (307) took no notice of a packet when its pieces did not
+        # reach it close together: about one Auto save in eight and four Professional saves in ten.
+        # While the light still reports exactly what it stored before, the same packet is sent again.
+        for _attempt in range(5):
             if packet and not await _write_schedule_packet(device, packet, transport, still_valid):
                 raise refusal or ValueError(device.command_error_message())
             if packet and not await device.async_refresh_state(schedule=key):

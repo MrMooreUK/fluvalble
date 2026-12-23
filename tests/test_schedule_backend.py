@@ -2162,10 +2162,11 @@ def test_card_edits_are_held_to_the_limits_of_the_changed_time(stored, change, m
 
 
 @pytest.mark.parametrize(
-    "transport,ignored,sends", [("classic5", 1, 2), ("classic5", 2, 2), ("classic5", 0, 1), ("facebd", 1, 1)]
+    "transport,ignored,sends",
+    [("classic5", 1, 2), ("classic5", 4, 5), ("classic5", 5, 5), ("classic5", 0, 1), ("facebd", 1, 1)],
 )
-def test_a_schedule_a_first_generation_light_took_no_notice_of_is_sent_once_more(transport, ignored, sends):
-    """A real 307 light dropped about one packet in eight without a word."""
+def test_a_schedule_a_first_generation_light_took_no_notice_of_is_sent_again(transport, ignored, sends):
+    """A real 307 light dropped schedule packets without a word, at times twice in a row."""
 
     async def run():
         device = _storing_device(transport)
