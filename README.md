@@ -254,7 +254,7 @@ The three tabs are the light's modes. The card shows the mode the light is in, a
 
 | Tab | What you can do |
 |---|---|
-| **Man** | Turn the dial to set the brightness of all channels, or press a coloured dot first to set one channel. Press the percentage to type a number. The round button switches the light on and off. **P1**-**P4** load a preset; hold one, or use **Save to P1–P4…**, to save the current light there. Lights with weather effects show them below; press the running one to stop it. |
+| **Man** | Turn the dial to make the whole light brighter or dimmer; the colour mix stays, because every channel moves in proportion. Press a coloured dot first to set one channel. Press the percentage to type a number. The round button switches the light on and off. **P1**-**P4** load a preset; hold one, or use **Save to P1–P4…**, to save the current light there. Lights with weather effects show them below; press the running one to stop it. |
 | **Auto** | See the day as a graph. Press **Day light** or **Night light** to set the levels, **Sunrise** or **Sunset** to set the times, and **Sleep** to switch the light off at night. |
 | **Pro** | See the graph and the time points. Press a time point to change it and hold it to delete it; the pencil lists all points with delete buttons and the plus adds one. |
 
@@ -270,13 +270,15 @@ The row below the Auto and Pro graphs has:
 
 **Save** in a dialog writes that one change to the light at once and checks that the
 light stored it; **Cancel** or Escape changes nothing. If the light refuses, the card
-keeps showing the old value and says why. If the schedule was changed elsewhere
-meanwhile, nothing is written and the card shows the new schedule.
+keeps showing the old value and says why. If the light does not confirm a write, the
+card reads the light again and shows what it has stored. If the light had another
+schedule than the card showed, nothing is written and the card shows the light's.
 Sunrise and sunset must not overlap and can last at most four hours each, and two
 time points cannot share a time. Times follow the light's local clock.
 
-Saving a schedule requires a Home Assistant administrator; the Man tab, the tabs
-themselves and the preview do not. Opening the card uses what Home Assistant already
+Changing a schedule, and keeping or deleting a profile under **Save as** and
+**Export**, requires a Home Assistant administrator; the Auto and Pro tabs say so to
+anyone else. The Man tab, the tabs themselves and the preview do not. Opening the card uses what Home Assistant already
 knows and does not connect over Bluetooth. The round arrow at the top reads the light
 again. A first-generation light only reports the schedule of the mode it is in.
 

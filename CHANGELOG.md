@@ -27,8 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - The dashboard card, now called **Fluval light**, looks like the light screen of the
-  FluvalConnect app and also has manual control: a dial, one dot per channel, on/off,
-  presets P1-P4 and weather effects. Its tabs Man, Auto and Pro are the light's modes,
+  FluvalConnect app and also has manual control: a dial for the whole mix or one channel,
+  on/off, presets P1-P4 and weather effects. Its tabs Man, Auto and Pro are the light's modes,
   so pressing one changes the mode. Every change is saved from its own dialog instead
   of with **Save changes**. Cards already on a dashboard keep working.
 - Tapping a Fluval light entity opens that same screen instead of the standard light
@@ -47,7 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no longer drops the stored shutoff settings.
 - Read timed effects from FFF0/SPP lights at every length the light sends.
 - First-generation lights: a schedule save the light took no notice of is sent again,
-  up to five times, and a mode selection once more. A Fresh & Plant (307) light dropped
+  up to five sends in all, and a mode selection once more. A Fresh & Plant (307) light dropped
   about one Auto save in eight and four Professional saves in ten.
 - Wait up to 2 s (was 0.75 s) for a light's answer to a read. On a slow Bluetooth link
   a Fresh & Plant (307) light answered after 0.4 to 1.4 s, so most reads were lost.

@@ -1,10 +1,12 @@
-"""Run isolated browser checks: python scripts/check_schedule_card_browser.py.
+"""Run isolated browser checks: python scripts/check_schedule_card_browser.py [chromium|firefox|webkit].
 
-Requires Playwright and its Chromium browser in the development environment.
+Requires Playwright and the chosen browser (Chromium when none is named) in the development environment.
 No Home Assistant, Bluetooth device or user browser is contacted.
 """
 
 import asyncio
+import math
+import sys
 from pathlib import Path
 
 from playwright.async_api import async_playwright
@@ -13,7 +15,10 @@ from playwright.async_api import async_playwright
 async def main():
     source = (Path(__file__).resolve().parents[1] / "custom_components/fluvalble/www/schedule-colours.js").read_text()
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        engine = sys.argv[1] if len(sys.argv) > 1 else "chromium"
+        browser = await getattr(playwright, engine).launch(
+            headless=True, args=["--no-sandbox"] if engine == "chromium" else []
+        )
         for early in (True, False):
             page = await browser.new_page()
             errors = []
@@ -121,11 +126,117 @@ async def main():
             assert saves["success"] == {"saved": True, "calls": 1, "baseline": 30, "shown": 45}
             assert saves["failure"] == {"saved": False, "message": "Readback did not confirm", "shown": 45}
             assert saves["stale"] == {"saved": False, "raw": {}, "message": "", "busy": ""}, saves["stale"]
+            # The Man screen with entity states, as Home Assistant gives them to the card.
+            await page.evaluate("""() => {
+                const ids=[1,2,3,4,5].map(i=>'number.c'+i);
+                window.card=document.querySelector('fluval-schedule-colours');window.calls=[];
+                window.auto={sunrise:{hour:6,minute:0,ramp:60},sunset:{hour:18,minute:0,ramp:60},sleep:null,
+                    day_levels:[50,50,50,50,50],night_levels:[5,5,5,5,5]};
+                window.light=(levels,mode='manual',admin=true,stored=auto)=>{
+                    const states={'light.l':{state:'on',attributes:{}},'select.m':{state:mode,attributes:{}}};
+                    levels.forEach((level,i)=>{states[ids[i]]={state:String(level),attributes:{}};});
+                    const fixture={mode,channels:ids.map((_,i)=>'Emitter '+(i+1)),effect_options:[],effect_windows:0,
+                        professional_points:[4,12],night_shutoff:true,
+                        entities:{light:'light.l',mode:'select.m',channels:ids,presets:[],device_id:'device'}};
+                    const library={factory:{auto:{},professional:{}},saved:{auto:{},professional:{}}};
+                    // The setter is what makes the card follow a mode that was changed elsewhere.
+                    card.hass={states,user:{is_admin:admin},
+                        callService:async(domain,service,data)=>{calls.push({service,...data});},
+                        callWS:async message=>{
+                            calls.push(message);
+                            if(message.type==='fluvalble/save_schedule')
+                                throw Error('Write sent, but readback failed. Reload to confirm the result');
+                            return {refresh_ok:true,fixture,library,colour_editor:{auto:stored,professional:null}};
+                        }};
+                };
+                window.sent=()=>calls.filter(call=>call.service==='set_channels')
+                    .map(call=>ids.map((_,i)=>call['channel_'+(i+1)]));
+            }""")
+            ring, chart = page.locator(".page .ring"), page.locator(".chart")
+
+            async def show(screen, *light):
+                await page.evaluate("values=>{calls.length=0;light(...values);}", list(light))
+                await screen.wait_for()
+                await page.wait_for_function("!card.busy")
+
+            async def sent(count=1):
+                await page.wait_for_function("count=>sent().length===count", arg=count)
+                await page.wait_for_function("!card.busy")
+                return await page.evaluate("sent()")
+
+            # With no channel selected the dial keeps the mix.
+            await show(ring, [0, 0, 0, 100, 4])
+            await ring.press("ArrowDown")
+            assert await sent() == [[0, 0, 0, 99, 4]]
+            # A fast drag is followed.
+            await show(ring, [10] * 5)
+            box = await ring.bounding_box()
+
+            def at(level):
+                angle = math.radians(135 + level * 2.7)
+                return box["x"] + 147.5 + 112.5 * math.cos(angle), box["y"] + 147.5 + 112.5 * math.sin(angle)
+
+            await page.mouse.move(*at(10))
+            await page.mouse.down()
+            for level in (45, 60, 75):
+                await page.mouse.move(*at(level))
+            await page.mouse.up()
+            assert await sent() == [[75] * 5]
+            # A mode changed elsewhere takes the dial away: the change under way is not sent, by drag or by key.
+            await show(ring, [10] * 5)
+            await page.mouse.move(*at(10))
+            await page.mouse.down()
+            await page.mouse.move(*at(50))
+            await show(chart, [10] * 5, "automatic")
+            await page.mouse.up()
+            assert await page.evaluate("[sent().length,card.adjusting]") == [0, None]
+            await show(ring, [10] * 5)
+            await ring.press("ArrowDown")
+            await show(chart, [10] * 5, "automatic", False)
+            await page.wait_for_timeout(700)
+            assert await page.evaluate("[sent().length,card.adjusting]") == [0, None]
+            assert await page.get_by_text("Only an administrator").count() == 1
+            # ...and the dial works again afterwards.
+            await show(ring, [10] * 5)
+            await ring.press("ArrowUp")
+            assert await sent() == [[11] * 5]
+            # Escape while a dialog's dial is being turned leaves no change under way behind.
+            await show(chart, [10] * 5, "automatic")
+            await page.get_by_role("button", name="Day light", exact=False).click()
+            await page.locator("dialog .ring").press("ArrowUp")
+            await page.keyboard.press("Escape")
+            assert await page.evaluate("[card.dialogs.length,card.adjusting]") == [0, None]
+            # A write the light did not confirm: the card reads the light again and shows what it has.
+            unconfirmed = await page.evaluate("""async () => {
+                const changed={...auto,sleep:{hour:22,minute:0}};
+                light([10,10,10,10,10],'automatic',true,changed);
+                const saved=await card.save('auto',changed);
+                return {saved,read:calls.at(-1).refresh,shown:card.raw.auto.sleep,message:card.message};
+            }""")
+            assert unconfirmed == {
+                "saved": False,
+                "read": True,
+                "shown": {"hour": 22, "minute": 0},
+                "message": "The light did not confirm the change. The card now shows what the light has stored; check it.",
+            }, unconfirmed
+            # The popup of the light entity is this card, also when a second integration shares the device.
+            await page.evaluate("""() => {
+                const home=document.body.appendChild(document.createElement('home-assistant'));
+                home.hass={...card._hass,entities:{'light.l':{platform:'fluvalble',device_id:'device'}},
+                    devices:{device:{config_entries:['other','fixture']}},
+                    callWS:async message=>message.type==='fluvalble/colour_editor_devices'
+                        ?[{id:'fixture',name:'Fish tank'}]:card._hass.callWS(message)};
+                home.dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId:'light.l'},bubbles:true,composed:true}));
+            }""")
+            popup = page.locator("dialog > fluval-schedule-colours")
+            await popup.wait_for()
+            assert await popup.evaluate("card=>card.entry") == "fixture"
             assert errors == []
             await page.close()
         await browser.close()
     print(
-        "PASS: registration, picker, cached selection, 4/5-channel layouts, editor, confirmed and failed saves, stale responses"
+        f"PASS in {engine}: registration, picker, cached selection, 4/5-channel layouts, editor, confirmed, failed and "
+        "unconfirmed saves, stale responses, dial mix, fast drag, mode changed elsewhere, administrator note, popup"
     )
 
 
