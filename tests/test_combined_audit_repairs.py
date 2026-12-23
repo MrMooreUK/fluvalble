@@ -344,6 +344,223 @@ async def test_a_reply_cut_short_does_not_swallow_the_next_reply():
         assert await device.async_refresh_state(schedule="native_auto_schedule")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["dropped", "closed", "replaced"])
+async def test_a_read_fails_when_its_connection_ended(ended):
+    from custom_components.fluvalble.core import client as client_module
+    from tests.test_client import _FakeGattClient, _plant_pro_characteristics
+
+    client = _make_client()
+    client.ping = MagicMock()
+    client.update_callback = MagicMock(return_value=True)
+    old = client.client = _FakeGattClient(_plant_pro_characteristics())
+    new = _FakeGattClient(_plant_pro_characteristics())
+    new.start_notify = AsyncMock()
+    await client._resolve_characteristics()
+    reply = bytearray(b"\xd2" + protocol.cbor_map({1: 1}))
+
+    async def answer_then_end(*_args, **_kwargs):
+        client.notify_callback(None, reply)
+        if ended == "dropped":
+            old.is_connected = False
+            client._on_disconnected(old)
+        elif ended == "closed":
+            await client._safe_disconnect()
+        else:
+            old.is_connected = False  # and nothing has said so yet
+            await client._ensure_client()
+
+    old.write_gatt_char = answer_then_end
+    new.on_write = lambda *_: client.notify_callback(None, reply)
+    with patch.object(client_module, "establish_connection", AsyncMock(return_value=new)):
+        assert not await client.request_state()
+        # The same answer on a connection that stays up is taken.
+        assert await client.request_state()
+    assert client.update_callback.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["start the effect", "restore the mix", "show the preview"])
+async def test_a_check_of_what_the_light_reported_is_not_made_on_a_new_connection(command):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    assert client._dispatch_update(_classic_manual_state(0, levels))
+    mix = dict(zip(device.numbers(), levels))
+    if command == "restore the mix":
+        assert await device.async_set_effect("Full moon")
+        await light.async_turn_off()
+    sent = []
+    client._write_packet.side_effect = lambda _uuid, packet: sent.append(packet.hex())
+
+    def reconnected():
+        # A connection made for the packet that waits: nothing was read on it.
+        if command != "restore the mix" or sent:
+            client._session_initialized = False
+
+    client._wait_for_command_gap.side_effect = reconnected
+    if command == "start the effect":
+        assert not await device.async_set_effect("Full moon")
+        assert not sent and not device.values["effect"] and not device.effect_off_mix
+        assert "connection to the light was lost" in device.command_error_message()
+    elif command == "restore the mix":
+        with pytest.raises(HomeAssistantError, match="connection to the light was lost"):
+            await light.async_turn_on()
+        assert sent == [protocol.old_switch_packet(True).hex()] and device.effect_off_mix == mix
+    else:
+        device.values["mode"] = "automatic"
+        frame = protocol.old_packet(b"\x68\x0c")
+        assert await device._async_send_preview(frame, "automatic")
+        client._session_initialized = False
+        assert not await device._async_send_preview(frame, "automatic")
+        assert await device._async_send_preview(frame)  # the stop is always sent
+        assert len(sent) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["save", "restore"])
+async def test_a_level_write_the_light_ignored_is_not_taken_as_confirmed(command):
+    from tests.test_last_manual_settings import saved
+
+    device, client, _ = _classic_power_fixture(328)
+    client._session_initialized = True
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    persist = AsyncMock()
+    device.configure_manual_settings(saved(device, [70, 60, 50, 40]), persist)
+
+    def report(**_):
+        # The light keeps reporting what it shows, also while each packet waits, and takes no packet.
+        assert client._dispatch_update(_old_manual_status([100, 200, 300, 400]))
+        return True
+
+    report()
+    client.request_state.side_effect = report
+    client._wait_for_command_gap.side_effect = report
+    if command == "save":
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 50))
+        assert device.diagnostics["last_manual_settings_status"] == "unconfirmed"
+    else:
+        assert not await device.async_restore_last_manual_settings()
+        assert device.diagnostics["status"] == "manual_restore_unconfirmed"
+    persist.assert_not_awaited()
+    assert list(device._last_manual_settings.values()) == [70, 60, 50, 40]
+    assert device._channel_values() == [10, 20, 30, 40]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["start the effect", "clear the effect"])
+async def test_a_report_begun_before_a_packet_left_does_not_say_what_the_packet_did(command):
+    from custom_components.fluvalble.core import encryption
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    assert client._dispatch_update(_classic_manual_state(0, levels))
+    # The light's report from before the packet, in the two notifications it comes in.
+    first, last = encryption.encode_message_chunks(
+        _classic_manual_state(9 if command == "clear the effect" else 0, levels)
+    )
+    sent = []
+    split = False
+
+    def gap():
+        if split and not sent:
+            client.notify_callback(None, first)
+
+    def write(_uuid, packet):
+        sent.append(packet.hex())
+        if split and len(sent) == 1:
+            client.notify_callback(None, last)
+
+    client._wait_for_command_gap.side_effect = gap
+    client._write_packet.side_effect = write
+    split = command == "start the effect"
+    assert await device.async_set_effect("Full moon")
+    assert device.values["effect"] == "Full moon"
+    sent.clear()
+    split = command == "clear the effect"
+    await light.async_turn_off()
+    assert device._channel_values() == [0, 0, 0, 0]
+    await light.async_turn_on()
+    assert sent[-1] == protocol.old_all_zone_packet(levels).hex()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["classic", "spp"])
+async def test_a_report_begun_before_a_command_is_dropped_and_a_later_one_applied(transport):
+    from custom_components.fluvalble.core import encryption
+
+    _, client, _ = _classic_power_fixture(328 if transport == "classic" else 545)
+    client.update_callback = MagicMock(return_value=True)
+    if transport == "classic":
+        chunks = encryption.encode_message_chunks(_old_manual_status([200] * 4))
+        client._classic_read_sent = client._classic_read_pending = True
+        client._classic_read_drained.clear()
+    else:
+        client.raw_facebd = client.spp_transport = True
+        packet = b"\xd2" + protocol.cbor_map({1: 0, 11: bytes(20), 12: bytes(20)})
+        chunks = [bytearray(packet[:20]), bytearray(packet[20:])]
+    assert len(chunks) == 2
+    client.notify_callback(None, chunks[0])
+    assert await client.send_now(b"\x68\x03\x00\x6b", verify=False)  # Off: an On already retires a pending read
+    client.notify_callback(None, chunks[1])
+    client.update_callback.assert_not_called()
+    assert not client.receive_buffer and not client.raw_receive_buffer
+    if transport == "classic":
+        # The read that report answered is over, and the report was no state read on this connection.
+        assert not client._classic_read_pending and client._classic_read_drained.is_set()
+        assert not client._session_initialized
+    for chunk in chunks:
+        client.notify_callback(None, chunk)
+    client.update_callback.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", ["off after On", "off while the mix waited", "an effect while the mix waited"])
+async def test_the_mix_is_kept_until_the_light_is_on_without_an_effect(reported):
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    assert client._dispatch_update(_classic_manual_state(0, levels))
+    assert await device.async_set_effect("Full moon")
+    await light.async_turn_off()
+    mix = dict(zip(device.numbers(), levels))
+    assert device.effect_off_mix == mix
+    effect = "effect" in reported
+    dark = _classic_manual_state(9 if effect else 0, [0] * 4, power=effect)
+    sent = []
+
+    def write(_uuid, packet):
+        sent.append(packet.hex())
+        if reported == "off after On":
+            assert client._dispatch_update(dark)
+
+    def gap():
+        if reported != "off after On" and sent:
+            assert client._dispatch_update(dark)
+
+    client._write_packet.side_effect = write
+    client._wait_for_command_gap.side_effect = gap
+    await light.async_turn_on()
+    assert sent == [protocol.old_switch_packet(True).hex()]
+    assert device.effect_off_mix == mix and device._channel_values() == [0, 0, 0, 0]
+    assert device.values["led_on_off"] is effect
+    if not effect:
+        # The next On that the light takes brings the mix back.
+        client._write_packet.side_effect = lambda _uuid, packet: sent.append(packet.hex())
+        client._wait_for_command_gap.side_effect = None
+        await light.async_turn_on()
+        assert sent[-1] == protocol.old_all_zone_packet(levels).hex()
+        assert device.effect_off_mix is None and device._channel_values() == levels
+
+
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
     from custom_components.fluvalble.core.client import MAX_CLASSIC_RECEIVE_BUFFER
     from custom_components.fluvalble.core.encryption import encrypt

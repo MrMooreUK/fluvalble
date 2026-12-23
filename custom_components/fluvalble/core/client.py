@@ -147,6 +147,8 @@ class Client:
         # A report whose first notification came before the read was sent does not answer it.
         self._read_restart: Callable[[], None] | None = None
         self._frame_predates_read = False
+        self._frame_predates_send = False
+        self._sessions_ended = 0
         self.last_error: str | None = None
         self.last_write_targets: list[str] = []
         self.last_write_verified = False
@@ -311,6 +313,7 @@ class Client:
 
             stale_client = self.client
             self.client = None
+            self._sessions_ended += 1
             self._session_initialized = False
             self._classic_primed = False
             self._classic_read_sent = False
@@ -384,6 +387,7 @@ class Client:
             return
 
         self.client = None
+        self._sessions_ended += 1
         self._session_initialized = False
         self._classic_primed = False
         self._classic_read_sent = False
@@ -443,8 +447,13 @@ class Client:
         if not self.ping_task:
             self.ping_task = asyncio.create_task(self._ping_loop())
 
-    def _dispatch_update(self, data: bytes) -> bool:
-        """Decode an update and signal waiters only for valid state packets."""
+    @property
+    def state_current(self) -> bool:
+        """Whether the light's state was read on the connection that is open now."""
+        return self._session_initialized
+
+    def _dispatch_update(self, data: bytes, *, stale: bool = False) -> bool:
+        """Decode an update and signal waiters only for valid state packets; a stale one is not applied."""
         if (
             not self.raw_facebd
             and self._classic_read_pending
@@ -459,6 +468,8 @@ class Client:
                 # waiter. The next complete report is eligible as usual.
                 self._classic_read_superseded = False
                 return False
+        if stale:
+            return False
         if self.raw_facebd:
             try:
                 decoded = protocol.decode_cbor_update(data)
@@ -479,8 +490,16 @@ class Client:
         return updated
 
     def _dispatch_frame(self, data: bytes) -> None:
-        """Apply a report put together from notifications; one begun before the running read restarts it."""
+        """Apply a report put together from notifications; one begun before the running read restarts it.
+
+        One begun before a command left is dropped: it says nothing about the light after that
+        command and would put the state from before it back.
+        """
         early, self._frame_predates_read = self._frame_predates_read, False
+        stale, self._frame_predates_send = self._frame_predates_send, False
+        if stale:
+            self._dispatch_update(data, stale=True)
+            return
         self._dispatch_update(data)
         if early and self._read_restart is not None:
             self._read_restart()
@@ -508,13 +527,13 @@ class Client:
                     and protocol.decode_cbor_update(payload) is not None
                 ):
                     self.raw_receive_buffer = b""
-                    self._frame_predates_read = False
+                    self._frame_predates_read = self._frame_predates_send = False
                     self._dispatch_update(payload)
                     return
                 self.raw_receive_buffer += payload
             elif payload.startswith(bytes((protocol.SPP_STATUS_HEADER,))):
                 self.raw_receive_buffer = payload
-                self._frame_predates_read = False
+                self._frame_predates_read = self._frame_predates_send = False
             else:
                 # Retain compatibility with a controller that sends a complete
                 # bare CBOR map rather than the documented D2 status frame.
@@ -544,7 +563,7 @@ class Client:
         # 0x68 frame, appends every chunk, and acts only once parsing succeeds.
         if decrypted[0] == 0x68:
             self.receive_buffer = b""
-            self._frame_predates_read = False
+            self._frame_predates_read = self._frame_predates_send = False
         elif not self.receive_buffer:
             return
         self.receive_buffer += decrypted
@@ -793,6 +812,7 @@ class Client:
         before_read runs right before the query is sent; a report that came or began earlier does not answer it.
         """
         client = await self._ensure_client()
+        session = self._sessions_ended
         if not self.raw_facebd and self._classic_read_superseded:
             # Do not overlap a fresh read with an untagged pre-power reply.
             # If it never arrives, retire the session before another read.
@@ -863,7 +883,8 @@ class Client:
             if not complete() and self.spp_transport:
                 # The first part of the next reply cannot be told from more of a reply that was cut short.
                 self.raw_receive_buffer = b""
-            return complete()
+            # What a connection reported before it was lost does not answer for the light now.
+            return complete() and self._sessions_ended == session
         finally:
             if self._read_restart is start:
                 self._read_restart = None
@@ -931,6 +952,9 @@ class Client:
                     if still_valid is not None and not still_valid():
                         self.last_error = "The light reported a change before the command was sent"
                         return False
+                    if self.receive_buffer or self.raw_receive_buffer:
+                        # The report arriving now began before this command.
+                        self._frame_predates_send = True
                     try:
                         await self._write_packet(target_uuid, data)
                     except (TimeoutError, BleakError, EOFError) as err:
@@ -995,6 +1019,7 @@ class Client:
             if expected_client is not None and client is not expected_client:
                 return
             self.client = None
+            self._sessions_ended += 1
             self._session_initialized = False
             self._classic_primed = False
             self._classic_read_sent = False

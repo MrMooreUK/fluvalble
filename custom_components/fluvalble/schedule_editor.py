@@ -104,9 +104,13 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
         if not await device.async_refresh_state(schedule=key, modes=modes):
             raise ValueError("Unable to read the fixture before saving")
         transport = _transport(device)
+        losses = device.connection_losses
 
         def prepare():
             check()
+            if device.connection_losses != losses:
+                # What was read before says nothing about the light after the connection came back.
+                raise ValueError("The connection to the light was lost. Try again")
             if device.values.get("mode") not in modes:
                 raise ValueError(f"Select {mode_name} mode on the light first")
             stored = device.values.get(key)

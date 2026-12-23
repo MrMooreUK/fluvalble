@@ -1820,6 +1820,38 @@ def test_a_classic_schedule_that_turned_unreadable_is_not_replaced(transport, ki
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("save", ["card", "action"])
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_a_schedule_read_before_the_connection_was_lost_is_not_written(transport, save):
+    async def run():
+        device = _storing_device(transport)
+        lamp, send = device.client, device.client.send_now
+        await device.async_refresh_state(schedule="native_auto_schedule")
+        baseline = editor_schedule(device.values["native_auto_schedule"])
+
+        async def reconnected(data, **options):
+            # The connection dropped after the read and is back for the write.
+            device.set_connected(False)
+            device.set_connected(True)
+            return await send(data, **options)
+
+        lamp.send_now = reconnected
+        with pytest.raises((ValueError, HomeAssistantError), match="connection to the light was lost"):
+            if save == "action":
+                await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+            else:
+                await async_save_schedule(
+                    device, "auto", dict(baseline, day_levels=[77] * lamp.count), baseline=baseline
+                )
+        assert not lamp.sent
+        # Read again on the connection that is there now, it is saved.
+        lamp.send_now = send
+        await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert lamp.sent
+
+    asyncio.run(run())
+
+
 def test_a_schedule_reported_in_parts_is_unknown_until_the_parts_fit():
     device = _storing_device("facebd")
     lamp = device.client

@@ -213,6 +213,8 @@ class Device:
         self.values["effect"] = None
         self._effect_readback_revision = 0
         self._send_mark: dict[str, int] | None = None
+        self._level_mark: dict[str, int] = {}  # the light's report counts when the last level packet left
+        self.connection_losses = 0
         # The last timed-effect record a FACEBD light reported, empty windows included.
         self.effect_record = b""
         # Raw stored payload, validated lazily because the channel count of an
@@ -410,7 +412,7 @@ class Device:
     async def _async_send_preview(self, packet: bytes, mode: str | None = None) -> bool:
         """Send one preview packet; with mode, only while the light is still in it."""
         # Unpaced and unverified; not a user command, so no write diagnostics.
-        still_valid = None if mode is None else lambda: self.values.get("mode") == mode
+        still_valid = None if mode is None else lambda: self._state_current() and self.values.get("mode") == mode
         return self.client is not None and bool(
             await self.client.send_now(packet, verify=False, pace=False, still_valid=still_valid)
         )
@@ -768,6 +770,7 @@ class Device:
             else:
                 self._schedule_reachability_refresh()
         else:
+            self.connection_losses += 1
             # Allow clock sync again on the next successful connect (#8).
             self._clock_synced = False
             self._clock_sync_started = False
@@ -1708,7 +1711,6 @@ class Device:
         single_channel = changed_channels[0] if len(changed_channels) == 1 and not force else None
         for channel, value in targets.items():
             self.values[channel] = value
-        manual_revisions = dict(self._control_readback_revision)
         ok = await self._async_send_channel_state(
             old_values,
             force_power=force,
@@ -1717,7 +1719,7 @@ class Device:
         if ok:
             self.effect_off_mix = None
             if remember_manual and self._manual_settings_save is not None:
-                await self._async_remember_manual(targets, manual_revisions)
+                await self._async_remember_manual(targets, self._level_mark)
             # Physical channel values are authoritative. Forget any cached RGB
             # request and refresh both exact sliders and the light's best-fit
             # display state without writing that approximation back.
@@ -1864,7 +1866,6 @@ class Device:
             return False
         if not self._manual_mode_for_restore():
             return False
-        revisions = dict(self._control_readback_revision)
         if not await self._async_set_channels_now(
             snapshot,
             force=True,
@@ -1874,7 +1875,7 @@ class Device:
         ):
             return False
         try:
-            confirmed = await self._async_confirm_manual(snapshot, revisions)
+            confirmed = await self._async_confirm_manual(snapshot, self._level_mark)
         except (TimeoutError, BleakError):
             confirmed = False
         if not confirmed:
@@ -1961,6 +1962,8 @@ class Device:
                 ok = await power(False)
 
         if channels_written:
+            # Only a report after the packet left confirms it.
+            self._level_mark = written
             # A report from before the packet left put the levels from before it back in the cache.
             # Only current lights are sent one channel alone.
             one = channel_index if self._uses_wifi_protocol() or self._uses_spp_protocol() else None
@@ -2109,31 +2112,30 @@ class Device:
             # timer must not undo the user's off indication with the curve.
             self._scheduled_power_off = not value
         # A nonzero bank means something else set the lamp since; that wins.
-        if (
-            attr == "led_on_off"
-            and value
-            and self.effect_off_mix
-            and not self.values.get("effect")
-            and self.values.get("mode") == "manual"
-            and not any(self._channel_values())
-        ):
+        if attr == "led_on_off" and value and self.effect_off_mix and self._awaits_effect_off_mix():
             ok = await self._async_restore_effect_off_mix()
         for handler in self.updates_component:
             handler()
         return ok and effect_cleared
 
+    def _awaits_effect_off_mix(self) -> bool:
+        """The light is on in Manual mode, dark, and runs no effect: the remembered mix can be written."""
+        return bool(
+            self.values.get("led_on_off")
+            and self.values.get("mode") == "manual"
+            and not self.values.get("effect")
+            and not any(self._channel_values())
+        )
+
     async def _async_restore_effect_off_mix(self) -> bool:
         """Write the pre-effect mix after power On; staging it while off does not survive."""
         mix = self.effect_off_mix or {}
-
-        def still_dark() -> bool:
-            return self.values.get("mode") == "manual" and not any(self._channel_values())
-
         revisions = self._mark_send()
         if not await self._async_send_packet(
-            protocol.old_all_zone_packet([mix[c] for c in self.numbers()]), still_valid=still_dark
+            protocol.old_all_zone_packet([mix[c] for c in self.numbers()]), still_valid=self._awaits_effect_off_mix
         ):
-            return not still_dark()  # the light was set to something else meanwhile; that wins
+            # The light reported something else meanwhile; that wins, and the mix waits for the next On.
+            return not self._awaits_effect_off_mix()
         for channel in self.numbers():
             if self._control_readback_revision[channel] == revisions[channel]:
                 self.values[channel] = mix[channel]
@@ -2570,6 +2572,10 @@ class Device:
             _LOGGER.warning("%s did not take the preview stop; the next command sends it again", self.name)
         return ok
 
+    def _state_current(self) -> bool:
+        """False on a connection the light's state was not read on: a check of what it reported does not hold there."""
+        return bool(getattr(self.client, "state_current", True))
+
     def _report_counts(self) -> dict[str, int]:
         return {**self._control_readback_revision, "effect": self._effect_readback_revision}
 
@@ -2591,11 +2597,16 @@ class Device:
             _LOGGER.warning("Cannot send Fluval state before BLE device is available")
             return False
         client = self.client
+        lost = False
 
         def leaving() -> bool:
+            nonlocal lost
             if mark is not None:
                 mark.update(self._report_counts())
-            return still_valid is None or still_valid()
+            if still_valid is None:
+                return True
+            lost = not self._state_current()
+            return not lost and still_valid()
 
         _LOGGER.debug(
             "Sending Fluval packet via %s (facebd=%s raw=%s): %s",
@@ -2606,6 +2617,8 @@ class Device:
         )
         expected_state = self._expected_state_for_packet(packet)
         if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=leaving):
+            if lost:
+                client.last_error = "The connection to the light was lost before the command was sent. Try again"
             self._set_diagnostic_error(
                 "write_failed",
                 client.last_error or "BLE write failed",
