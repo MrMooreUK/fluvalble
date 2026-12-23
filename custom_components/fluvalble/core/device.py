@@ -113,6 +113,7 @@ DAY_MINUTES = 24 * 60
 # FluvalConnect's preview: position = int(tick * 3.33), one tick per 100 ms.
 PREVIEW_MINUTES_PER_SECOND = 33.3
 PREVIEW_TICK_SECONDS = 0.1
+LOST_TRACK = "Home Assistant lost track of the light before the command was sent. Try again"
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -215,6 +216,7 @@ class Device:
         self._send_mark: dict[str, int] | None = None
         self._level_mark: dict[str, int] = {}  # the light's report counts when the last level packet left
         self.connection_losses = 0
+        self._whole_manual_reports = 0
         # The last timed-effect record a FACEBD light reported, empty windows included.
         self.effect_record = b""
         # Raw stored payload, validated lazily because the channel count of an
@@ -1599,8 +1601,9 @@ class Device:
         allow_noop: bool = True,
         brightness: int | None = None,
         default_channels: Callable[[], dict[str, int]] | None = None,
+        confirm_manual: bool = False,
     ) -> bool:
-        """Apply one channel frame inside an active command transaction."""
+        """Apply one channel frame inside an active command transaction; confirm_manual fails it without a matching readback."""
         if brightness is None and not self._valid_channel_request(values):
             return False
         self.cancel_channel_mode_restore(clear_saved_mode=not restore_mode_on_zero)
@@ -1616,8 +1619,13 @@ class Device:
         channels = self.numbers()
         if brightness is None and not self._valid_channel_request(values):
             return False
+        # After a dropped report the cached levels may be behind the light: nothing is filled in or left out by them.
+        stale = self._state_stale()
+        if stale and (brightness is not None or set(values) != set(channels)):
+            self._set_diagnostic_error("write_failed", LOST_TRACK)
+            return False
         effect_active = bool(self.values.get("effect"))
-        force = force or effect_active
+        force = force or effect_active or stale
         targets = {channel: max(0, min(100, int(values.get(channel, self.values[channel])))) for channel in channels}
         if not targets:
             return False
@@ -1718,12 +1726,16 @@ class Device:
         )
         if ok:
             mark = self._level_mark
-            if remember_manual and self._manual_settings_save is not None:
+            confirmed = True
+            if confirm_manual:
+                try:
+                    confirmed = await self._async_confirm_manual(targets, mark)
+                except (TimeoutError, BleakError):
+                    confirmed = False
+            elif remember_manual and self._manual_settings_save is not None:
                 await self._async_remember_manual(targets, mark)
             # An effect the light reports after the levels left did not stop; its mix is still owed.
             ok = not self._effect_reported_since(mark)
-            if ok or not any(targets.values()):
-                self.effect_off_mix = None  # an explicit all-zero request must not be undone by the next On
             # Physical channel values are authoritative. Forget any cached RGB
             # request and refresh both exact sliders and the light's best-fit
             # display state without writing that approximation back.
@@ -1732,6 +1744,16 @@ class Device:
                 self._set_diagnostic_error("effect_still_active", "The light still reports an effect")
             elif effect_active:
                 self._clear_effect_state()
+            # The mix is owed until the light is lit with it; an explicit all-zero request must not be undone by the next On.
+            if not any(targets.values()) or (
+                ok and self._on_in_manual_without_effect() and any(self._channel_values())
+            ):
+                self.effect_off_mix = None
+            if ok and not confirmed:
+                self._set_diagnostic_error(
+                    "manual_restore_unconfirmed", "Manual settings write was not confirmed by readback"
+                )
+                ok = False
             for handler in self.updates_component:
                 handler()
             if ok and restore_mode_on_zero and not any(targets.values()):
@@ -1818,29 +1840,24 @@ class Device:
         return self._current_manual_bank() is not None
 
     async def _async_confirm_manual(self, expected, revisions) -> bool:
-        """Require a complete fresh Manual report from one connection, not optimistic command values."""
-        if revisions.get("losses", self.connection_losses) != self.connection_losses:
-            # What the light reported before the connection was lost does not add up with what it reports after.
-            revisions = self._report_counts()
+        """Require one reply with Manual mode and every level, and no effect reported since the level packet left.
 
-        def confirmed():
-            return (
-                revisions.get("losses", self.connection_losses) == self.connection_losses
-                and not self._effect_reported_since(revisions)
-                and self.values.get("mode") == "manual"
-                and self._control_readback_revision["mode"] > revisions.get("mode", 0)
-                and all(
-                    self._control_readback_revision[channel] > revisions.get(channel, 0)
-                    and self.values.get(channel) == value
-                    for channel, value in expected.items()
-                )
-            )
-
-        if not confirmed():
-            # One reply must bring the mode and every level: parts of two reports do not add up to one state.
-            if not await self.async_refresh_state(manual=True):
-                return False
-        return confirmed()
+        Parts of several reports do not add up to one state. Without one whole report since the packet
+        left, on the connection it left on, the light is read again.
+        """
+        if self._effect_reported_since(revisions):
+            return False
+        if (
+            revisions.get("losses") != self.connection_losses
+            or self._whole_manual_reports == revisions.get("whole")
+            or self.values.get("mode") != "manual"
+        ) and not await self.async_refresh_state(manual=True):
+            return False
+        return (
+            self.values.get("mode") == "manual"
+            and not self._effect_reported_since(revisions)
+            and all(self.values.get(channel) == value for channel, value in expected.items())
+        )
 
     async def _async_remember_manual(self, expected, revisions) -> None:
         """Retain only a fully confirmed user-commanded bank."""
@@ -1887,16 +1904,8 @@ class Device:
             remember_manual=False,
             expected_manual_identity=identity,
             require_manual_mode=True,
+            confirm_manual=True,
         ):
-            return False
-        try:
-            confirmed = await self._async_confirm_manual(snapshot, self._level_mark)
-        except (TimeoutError, BleakError):
-            confirmed = False
-        if not confirmed:
-            self._set_diagnostic_error(
-                "manual_restore_unconfirmed", "Manual settings write was not confirmed by readback"
-            )
             return False
         return True
 
@@ -2290,6 +2299,9 @@ class Device:
         if not stored and not self.supports_manual_presets():
             self._set_diagnostic_error("unsupported_manual_preset", "This fixture does not support manual presets")
             return False
+        if self._state_stale():
+            self._set_diagnostic_error("write_failed", LOST_TRACK)
+            return False
         if self.values.get("mode") != "manual":
             self._set_diagnostic_error(
                 "manual_preset_requires_manual_mode",
@@ -2476,7 +2488,8 @@ class Device:
             except (TimeoutError, BleakError) as err:
                 _LOGGER.debug("Unable to read Fluval state during clock sync", exc_info=err)
 
-            return await self._async_finish_clock_sync(self.client.observed_state)
+            # A lost connection clears the mark: the time went to a connection that is gone.
+            return self._clock_sync_started and await self._async_finish_clock_sync(self.client.observed_state)
 
     async def _async_send_clock_command(self) -> bool:
         """Send only the fixture clock command used before the APK state read."""
@@ -2502,12 +2515,16 @@ class Device:
 
     async def _async_finish_clock_sync(self, state: dict[int, object]) -> bool:
         """Apply the APK's FACEBD timezone follow-up and record completion."""
+        losses = self.connection_losses
         if self._uses_wifi_protocol():
             # A split reply can bring the offset key later; _decode_wifi_update then sends the timezone.
             self._offset_awaited = not self._offset_reported and protocol.WIFI_TZ_OFFSET_KEY not in state
             if not self._offset_awaited and not await self._async_send_offset():
                 return False
 
+        if losses != self.connection_losses:
+            # The connection the time went to was lost meanwhile; the next one gets the clock again.
+            return False
         self._clock_synced = True
         self._clock_sync_started = False
         # Of the time that was sent: the summer/winter change may have come since.
@@ -2592,11 +2609,16 @@ class Device:
         """False when a check of what the light reported does not hold: not read on this connection, or a report dropped."""
         return bool(getattr(self.client, "state_current", True))
 
+    def _state_stale(self) -> bool:
+        """A report was dropped and no read brought the whole state since: the cache may be behind the light."""
+        return getattr(self.client, "state_stale", False) is True
+
     def _report_counts(self) -> dict[str, int]:
         return {
             **self._control_readback_revision,
             "effect": self._effect_readback_revision,
             "losses": self.connection_losses,
+            "whole": self._whole_manual_reports,
         }
 
     def _mark_send(self) -> dict[str, int]:
@@ -2638,7 +2660,7 @@ class Device:
         expected_state = self._expected_state_for_packet(packet)
         if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=leaving):
             if lost:
-                client.last_error = "Home Assistant lost track of the light before the command was sent. Try again"
+                client.last_error = LOST_TRACK
             self._set_diagnostic_error(
                 "write_failed",
                 client.last_error or "BLE write failed",
@@ -3031,6 +3053,16 @@ class Device:
         return False
 
     def decode_update_packet(self, data: bytes | bytearray) -> bool:
+        """Apply one report from the light; one that brings Manual mode and every level is counted as a whole bank."""
+        before = dict(self._control_readback_revision)
+        updated = self._decode_update_packet(data)
+        if self.values.get("mode") == "manual" and all(
+            self._control_readback_revision[key] > before[key] for key in ("mode", *self.numbers())
+        ):
+            self._whole_manual_reports += 1
+        return updated
+
+    def _decode_update_packet(self, data: bytes | bytearray) -> bool:
         """Decode the received Fluval packet and sort into values."""
         if data and data[0] == protocol.SPP_STATUS_HEADER:
             try:

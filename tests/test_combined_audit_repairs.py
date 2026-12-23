@@ -598,21 +598,32 @@ async def test_a_schedule_is_not_written_after_a_report_was_dropped(changed):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost", [False, True])
-async def test_reports_from_two_connections_do_not_confirm_a_level_write_together(lost):
+@pytest.mark.parametrize(
+    "reported", ["in parts", "whole", "whole, then the connection was lost", "whole, then an effect"]
+)
+async def test_levels_are_confirmed_by_one_whole_report_or_a_new_read(reported):
     device = make_device(545, "spp")
     mark = device._report_counts()
 
     def part(fields):
         assert device.decode_update_packet(b"\xd2" + protocol.cbor_map(fields))
-        return True
 
-    part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50})
-    if lost:
+    if reported == "in parts":
+        part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50})
+        part({7: 50, 14: 0})
+    else:
+        part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50, 7: 50, 14: 0})
+    if "lost" in reported:
         device.set_connected(False)
-    device.async_refresh_state = AsyncMock(side_effect=lambda **_: part({7: 50, 14: 0}))
-    # Reports from before a loss never count towards the levels read after it.
-    assert await device._async_confirm_manual(dict.fromkeys(device.numbers(), 50), mark) is not lost
+    if "effect" in reported:
+        part({14: 1})
+    device.async_refresh_state = AsyncMock(return_value=False)
+    assert await device._async_confirm_manual(dict.fromkeys(device.numbers(), 50), mark) is (reported == "whole")
+    if reported in ("in parts", "whole, then the connection was lost"):
+        # Parts do not add up to one state, and neither does a report from a connection that is gone.
+        device.async_refresh_state.assert_awaited_once_with(manual=True)
+    else:
+        device.async_refresh_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -746,6 +757,68 @@ async def test_an_effect_the_light_still_reports_after_a_stop_is_not_hidden(read
     sent.clear()
     await light.async_turn_off()
     assert sent[0] == protocol.old_all_zone_packet([0] * 4).hex()  # Off still ends the effect first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["stop", "restore"])
+@pytest.mark.parametrize("read", ["dark", "off", "effect"])
+async def test_the_mix_is_owed_until_the_light_is_lit_with_it(command, read):
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    client.request_state = type(client).request_state.__get__(client)
+    device.configure_manual_settings(device.stored_bank(dict.fromkeys(device.numbers(), 70)), AsyncMock())
+    assert client._dispatch_update(_classic_manual_state(0, levels))
+    assert await device.async_set_effect("Full moon")
+    assert client._dispatch_update(_classic_manual_state(9, [0] * 4))
+    wrote = []
+    reply = {
+        "dark": _classic_manual_state(0, [0] * 4),
+        "off": _classic_manual_state(0, levels, power=False),
+        "effect": _classic_manual_state(9, [0] * 4),
+    }[read]
+
+    def write(_uuid, packet):
+        wrote.append(packet)
+        if packet == protocol.old_read_params_packet():
+            # Before the levels are written the effect runs; after, the light says what this case is about.
+            assert client._dispatch_update(reply if len(wrote) > 1 else _classic_manual_state(9, [0] * 4))
+
+    client._write_packet.side_effect = write
+    if command == "stop":
+        assert await device.async_stop_effect() is (read != "effect")
+    else:
+        assert not await device.async_restore_last_manual_settings()
+        assert protocol.old_all_zone_packet([70] * 4) in wrote
+    # Not the levels that were just refused, and not nothing: the mix from before the effect.
+    assert device.effect_off_mix == dict(zip(device.numbers(), levels))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["all levels", "one level", "brightness", "save P2"])
+async def test_levels_cached_before_a_dropped_report_are_not_used_to_fill_in_or_skip(command):
+    device = make_device(545, "spp")
+    device.client = SimpleNamespace(state_stale=True, last_error=None)
+    report(device, "spp", [90] * 5)
+    device._async_send_packet = AsyncMock(return_value=True)
+    if command == "all levels":
+        # The cache says nothing would change; the light may hold other levels, so all five are sent.
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 90))
+        assert protocol.spp_all_zone_packet([90] * 5) in [
+            call.args[0] for call in device._async_send_packet.await_args_list
+        ]
+        return
+    if command == "one level":
+        assert not await device.async_set_channels({"channel_1": 30})
+    elif command == "brightness":
+        assert not await device.async_set_master_brightness(50)
+    else:
+        assert not await device.async_save_manual_preset(2)
+    device._async_send_packet.assert_not_awaited()
+    assert "lost track" in device.diagnostics["last_error"]
 
 
 def _spp_link(levels):
@@ -895,6 +968,7 @@ async def test_set_up_fails_when_its_connection_was_replaced_before_it_ended():
         with pytest.raises(ValueError):
             await device.async_start_preview("automatic")
     assert not client.state_current and not device.preview_running
+    assert not device._clock_synced  # the time went to the connection that is gone; the next set-up sends it again
 
 
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():

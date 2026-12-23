@@ -461,6 +461,11 @@ class Client:
             and bool(self.client.is_connected)
         )
 
+    @property
+    def state_stale(self) -> bool:
+        """A report was dropped on this connection and no read has brought the whole state since."""
+        return self._state_stale
+
     def _dispatch_update(self, data: bytes, *, stale: bool = False) -> bool:
         """Decode an update and signal waiters only for valid state packets; a stale one is not applied."""
         if (
