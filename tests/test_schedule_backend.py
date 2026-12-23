@@ -812,7 +812,9 @@ class _StoringLamp(_PreviewLamp):
         if self.spp_transport:
             self.state[protocol.SPP_MODE_KEY] = mode
 
-    async def send_now(self, data, *, expected_state=None, verify=True, pace=True):
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True, still_valid=None):
+        if still_valid is not None and not still_valid():
+            return False
         self.sent.append(bytes(data))
         if self.deaf:
             return True
@@ -1147,7 +1149,11 @@ def _card(device, *, command=2, is_admin=True, library=None, **msg):
         if library is not None:  # one file for all lights, kept between calls
             library.setdefault("schedule_library", hass.data[DOMAIN]["schedule_library"])
             hass.data[DOMAIN].update(library)
-        await register.call_args_list[command].args[1](hass, connection, {"id": 7, "entry_id": "entry_1", **msg})
+        try:
+            await register.call_args_list[command].args[1](hass, connection, {"id": 7, "entry_id": "entry_1", **msg})
+        finally:
+            if library is not None:
+                library["schedule_library"] = hass.data[DOMAIN]["schedule_library"]
 
     with (
         patch.dict(sys.modules, {"homeassistant.components.frontend": SimpleNamespace(add_extra_js_url=MagicMock())}),
@@ -1286,7 +1292,7 @@ def test_named_schedules_are_kept_per_product_without_using_the_light():
         store("Evening", None, is_admin=False)
 
     # Another light of the same product sees it; another product does not.
-    store_file, saved = kept["schedule_library"]
+    store_file, _, saved = kept["schedule_library"]
     assert store_file.data == saved == {"532-4": {"auto": {"Evening": schedule}}}
     hass = _FakeHass(_storing_device("mqtt"))
     hass.data[DOMAIN].update(kept)
@@ -1309,6 +1315,42 @@ def test_unreadable_library_is_not_overwritten(error):
     with patch("homeassistant.helpers.storage.Store.async_load", AsyncMock(side_effect=error)):
         connection = _card(device, command=3, schedule="auto", name="Evening", value=None)
     assert "could not be loaded" in connection.send_error.call_args.args[2]
+
+
+def test_a_failed_library_save_changes_nothing_and_saves_do_not_mix():
+    from custom_components.fluvalble.schedule_library import async_load_library, async_store_schedule, schedule_library
+
+    async def run():
+        device, data = _storing_device("facebd"), {}
+        await async_load_library(None, data)
+        store = data["schedule_library"][0]
+        schedule = factory_schedules("aquasky_current")["auto"]["Deep Lake"]
+        names = lambda: list(schedule_library(data, device)["saved"]["auto"])  # noqa: E731
+        await async_store_schedule(data, device, "auto", "Tank", schedule)
+
+        written, release, save = [], asyncio.Event(), store.async_save
+
+        async def slow(value):
+            await release.wait()
+            written.append(list(value["532-4"]["auto"]))
+            await save(value)
+
+        with patch.object(store, "async_save", AsyncMock(side_effect=FileExistsError)):
+            with pytest.raises(OSError):
+                await async_store_schedule(data, device, "auto", "Tank", None)
+        assert names() == ["Tank"]
+        with patch.object(store, "async_save", slow):
+            both = asyncio.gather(
+                *(async_store_schedule(data, device, "auto", name, schedule) for name in ("Work", "Home"))
+            )
+            await asyncio.sleep(0)
+            assert names() == ["Tank"]
+            release.set()
+            await both
+        assert written == [["Tank", "Work"], ["Tank", "Work", "Home"]]
+        assert names() == ["Tank", "Work", "Home"]
+
+    asyncio.run(run())
 
 
 def test_classic_manual_mode_does_not_report_an_empty_effect_list():
@@ -1566,6 +1608,56 @@ def test_a_mode_change_reported_while_the_preview_stops_is_refused(transport):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("change, message", [("mode", "Select Automatic mode"), ("schedule", "Schedule changed")])
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_a_change_reported_just_before_the_write_stops_it(transport, change, message):
+    """A notification can still arrive while the packet waits for its turn."""
+
+    async def run():
+        device = _storing_device(transport)
+        await device.async_refresh_state(schedule="active")
+        baseline = editor_schedule(device.values["native_auto_schedule"])
+        lamp, send = device.client, device.client.send_now
+
+        async def notified(data, **options):
+            if change == "mode":
+                device.values["mode"] = "manual"
+            else:
+                device.values["native_auto_schedule"] = {**baseline, "day_levels": [79] * lamp.count}
+            return await send(data, **options)
+
+        lamp.send_now = notified
+        with pytest.raises(ValueError, match=message):
+            await async_save_schedule(device, "auto", {**baseline, "day_levels": [80] * lamp.count}, baseline=baseline)
+        assert not lamp.sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_stop_as_the_first_command_waits_until_the_protocol_is_known(reachable):
+    async def run():
+        device = _preview_device("spp")
+        known = False
+
+        async def connect(**_):
+            nonlocal known
+            known = reachable
+            return reachable
+
+        device._uses_spp_protocol = lambda: known
+        device.client.ensure_connected = connect
+        if reachable:
+            await _act(device, "stop_preview")
+        else:
+            with pytest.raises(HomeAssistantError):
+                await _act(device, "stop_preview")
+        assert device.client.sent == ([_PREVIEW_FRAMES["spp"][1]] if reachable else [])
+        assert device._preview_stop_owed is not reachable
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("schedule", ["auto", "professional"])
 def test_card_adds_a_timed_effect_to_a_classic_light_that_reports_none(schedule):
     """As in FluvalConnect: a schedule without the six effect bytes means none is stored."""
@@ -1602,7 +1694,7 @@ def test_a_command_sends_a_missed_preview_stop_again_once_connected(transport, c
             assert await device.async_select_option("mode", "manual")
             assert len(stops) == 2
             assert device._preview_stop_owed is (missed == 2)
-            assert ("did not take the preview stop" in caplog.text) is (missed == 2)
+            assert "did not take the preview stop" in caplog.text
 
     asyncio.run(run())
 

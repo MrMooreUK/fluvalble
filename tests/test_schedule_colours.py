@@ -192,7 +192,7 @@ def test_classic_commit_settle_precedes_return(transport, success):
 
     events = []
 
-    async def send(packet):
+    async def send(packet, **_):
         events.append("write")
         return success
 

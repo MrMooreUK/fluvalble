@@ -805,7 +805,7 @@ def test_professional_timing_batch_is_one_verified_native_write(transport, count
         with patch("custom_components.fluvalble.schedule_editor.asyncio.sleep", new=AsyncMock()):
             connection = await setup_editor_for_test([FluvalRuntimeData(device=d)], call)
         connection.send_result.assert_called_once_with(1, {"schedule": expected})
-        d._async_send_packet.assert_awaited_once_with(wire)
+        assert [call.args for call in d._async_send_packet.await_args_list] == [(wire,)]
         assert [point["minute"] for point in expected] == [60, 1100, 1150, 1200]
         assert [point["channel_1"] for point in expected] == [50, 70, 60, 50]
         assert [point["minute"] for point in original] == [60, 480, 900, 1200]

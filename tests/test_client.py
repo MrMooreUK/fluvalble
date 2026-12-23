@@ -343,6 +343,35 @@ async def _async_test_send_now_paces_commands_for_resolved_transport():
         assert sleep.await_args.args[0] == pytest.approx(expected_gap)
 
 
+@pytest.mark.parametrize("fails", [0, 1])
+def test_send_now_asks_right_before_every_attempt_whether_to_send(fails):
+    async def run():
+        gatt = _FakeGattClient(_plant_pro_characteristics())
+        client = _make_client()
+        client.client = gatt
+        client.ping = MagicMock()
+        await client._resolve_characteristics()
+        client.last_command_at = client_module.time.time()
+        client._write_packet = AsyncMock(side_effect=client_module.BleakError("busy"))
+        events = []
+
+        async def wait(_seconds):
+            events.append("wait")
+
+        def still_valid():
+            events.append("ask")
+            return events.count("ask") <= fails
+
+        with patch.object(client_module.asyncio, "sleep", wait):
+            assert not await client.send_now(b"packet", still_valid=still_valid)
+        assert events == ["wait", "ask"] * (fails + 1)
+        assert client._write_packet.await_count == fails
+        assert client.client is gatt  # the link itself is fine
+        assert "reported a change" in client.last_error
+
+    asyncio.run(run())
+
+
 def test_write_packet_prefers_write_without_response():
     asyncio.run(_async_test_write_packet_prefers_write_without_response())
 

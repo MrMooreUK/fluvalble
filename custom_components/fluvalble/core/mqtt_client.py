@@ -264,13 +264,16 @@ class MqttClient:
                     self.status_callback(False)
                 return False
 
-    async def send_now(self, data, *, expected_state=None, verify=True, pace=True) -> bool:
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True, still_valid=None) -> bool:
         async with self._command_lock:
             await self._preempt_poll()
             self.last_write_verified = False
             self.last_write_targets = []
             self.last_expected_state = dict(expected_state or {})
             if not await self.ensure_connected():
+                return False
+            if still_valid is not None and not still_valid():
+                self.last_error = "The light reported a change before the command was sent"
                 return False
             try:
                 await self._publish("property_set", bytes(data))

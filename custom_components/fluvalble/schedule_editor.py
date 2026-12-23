@@ -8,6 +8,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
+from homeassistant.exceptions import HomeAssistantError
 
 from .core.effects import EFFECT_NONE
 from .core.schedule_colours import (
@@ -72,9 +73,9 @@ def _fixture_labels(hass, entries):
     return result
 
 
-async def _write_schedule_packet(device, packet, transport):
+async def _write_schedule_packet(device, packet, transport, still_valid=None):
     """Let classic firmware commit schedule memory before another command."""
-    if not await device._async_send_packet(packet):
+    if not await device._async_send_packet(packet, still_valid=still_valid):
         return False
     if transport == "classic":
         # Community readback verification on CC2541 / FluvalSmart V2.9.
@@ -118,8 +119,21 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
                 raise ValueError("The light did not stop its preview. Try again")
             # The light may have reported another mode or schedule meanwhile.
             expected, packet = prepare()
-        if packet and not await _write_schedule_packet(device, packet, transport):
-            raise ValueError(device.command_error_message())
+        refusal = None
+
+        def still_valid():
+            # The light may report another mode or schedule until the packet leaves.
+            nonlocal refusal
+            try:
+                if prepare() == (expected, packet):
+                    return True
+                refusal = ValueError("Schedule changed. Reload it before saving")
+            except (ValueError, HomeAssistantError) as err:
+                refusal = err
+            return False
+
+        if packet and not await _write_schedule_packet(device, packet, transport, still_valid):
+            raise refusal or ValueError(device.command_error_message())
         if packet and not await device.async_refresh_state(schedule=key):
             raise ValueError("Write sent, but readback failed. Reload to confirm the result")
         confirmed = normalize(device.values.get(key))

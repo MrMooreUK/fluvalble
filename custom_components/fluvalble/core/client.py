@@ -865,8 +865,9 @@ class Client:
         expected_state: dict[int, object] | None = None,
         verify: bool = True,
         pace: bool = True,
+        still_valid: Callable[[], bool] | None = None,
     ) -> bool:
-        """Connect and write a packet before returning to Home Assistant."""
+        """Connect and write a packet, unless still_valid says no right before it leaves."""
         async with self._command_lock:
             try:
                 self.last_write_targets = []
@@ -897,6 +898,9 @@ class Client:
                     self._classic_read_superseded = True
                 wrote_target = False
                 for attempt in range(1, WRITE_RETRIES + 1):
+                    if still_valid is not None and not still_valid():
+                        self.last_error = "The light reported a change before the command was sent"
+                        return False
                     try:
                         await self._write_packet(target_uuid, data)
                     except (TimeoutError, BleakError, EOFError) as err:

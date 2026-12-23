@@ -388,6 +388,19 @@ async def test_mismatching_readback_is_not_success(broker):
 
 
 @pytest.mark.asyncio
+async def test_a_command_that_is_no_longer_valid_is_not_published(broker):
+    c = client()
+    try:
+        assert await c.ensure_connected()
+        broker.async_publish.reset_mock()
+        assert not await c.send_now(protocol.wifi_switch_packet(True), still_valid=lambda: False)
+        broker.async_publish.assert_not_called()
+        assert "reported a change" in c.last_error
+    finally:
+        await c.stop()
+
+
+@pytest.mark.asyncio
 async def test_broker_disconnect_clears_online_and_blocks_publish(broker):
     c = client()
     assert await c.ensure_connected()

@@ -1,5 +1,7 @@
 """FluvalConnect's ready-made schedules and the ones a user saved by name."""
 
+import asyncio
+from copy import deepcopy
 import logging
 
 from homeassistant.exceptions import HomeAssistantError
@@ -80,7 +82,7 @@ def factory_schedules(spectrum_profile):
 async def async_load_library(hass, domain_data):
     store = Store(hass, 1, "fluvalble.schedules")
     try:
-        domain_data[_LIBRARY] = store, await store.async_load() or {}
+        domain_data[_LIBRARY] = store, asyncio.Lock(), await store.async_load() or {}
     except (OSError, HomeAssistantError):  # Store wraps a disk error in the second one
         # Without the file's content, saving would overwrite it: leave the library out.
         _LOGGER.warning("Unable to load saved Fluval schedules", exc_info=True)
@@ -93,7 +95,7 @@ def _product_key(device):
 
 def schedule_library(domain_data, device):
     """Return the ready-made and saved schedules the card can load for this light."""
-    _, saved = domain_data.get(_LIBRARY, (None, {}))
+    *_, saved = domain_data.get(_LIBRARY, ({},))
     return {
         "factory": factory_schedules(device.spectrum_profile() if device else None),
         "saved": {"auto": {}, "professional": {}, **(saved.get(_product_key(device), {}) if device else {})},
@@ -106,11 +108,14 @@ async def async_store_schedule(domain_data, device, kind, name, value):
         raise ValueError("Saved schedules could not be loaded. Restart Home Assistant and try again")
     if not (name := name.strip()) or len(name) > 60:
         raise ValueError("Give the schedule a name of at most 60 characters")
-    store, saved = domain_data[_LIBRARY]
-    schedules = saved.setdefault(_product_key(device), {}).setdefault(kind, {})
-    if value is None:
-        schedules.pop(name, None)
-    else:
-        schedules[name] = value
-    await store.async_save(saved)
+    store, lock, _ = domain_data[_LIBRARY]
+    async with lock:
+        saved = deepcopy(domain_data[_LIBRARY][2])
+        schedules = saved.setdefault(_product_key(device), {}).setdefault(kind, {})
+        if value is None:
+            schedules.pop(name, None)
+        else:
+            schedules[name] = value
+        await store.async_save(saved)
+        domain_data[_LIBRARY] = store, lock, saved  # a failed save leaves the library as it was
     return schedule_library(domain_data, device)

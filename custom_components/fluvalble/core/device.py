@@ -446,7 +446,8 @@ class Device:
         self._drop_preview()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
-        return await self._async_send_preview_stop(DAY_MINUTES - 1)
+        # Sends the stop that is due, once the connection tells which protocol the light speaks.
+        return await self._async_prepare_command() and not self._preview_stop_owed
 
     async def _async_send_preview_stop(self, position: int) -> bool:
         self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(position))
@@ -2083,7 +2084,8 @@ class Device:
         for channel in self.numbers():
             if self._control_readback_revision[channel] == revisions[channel]:
                 self.values[channel] = mix[channel]
-        self.effect_off_mix = None
+        if any(self._channel_values()):  # a light that still reports itself dark gets the mix at the next On
+            self.effect_off_mix = None
         return True
 
     @serialized_device_command
@@ -2509,8 +2511,10 @@ class Device:
             _LOGGER.warning("%s did not take the preview stop; the next command sends it again", self.name)
         return ok
 
-    async def _async_send_packet(self, packet: bytes, *, verify: bool = True) -> bool:
-        """Send one already-built command packet to the controller."""
+    async def _async_send_packet(
+        self, packet: bytes, *, verify: bool = True, still_valid: Callable[[], bool] | None = None
+    ) -> bool:
+        """Send one already-built command packet, unless still_valid says no right before it leaves."""
         if not await self._async_ensure_client() or self.client is None:
             _LOGGER.warning("Cannot send Fluval state before BLE device is available")
             return False
@@ -2524,7 +2528,7 @@ class Device:
             packet.hex(),
         )
         expected_state = self._expected_state_for_packet(packet)
-        if not await client.send_now(packet, expected_state=expected_state, verify=verify):
+        if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=still_valid):
             self._set_diagnostic_error(
                 "write_failed",
                 client.last_error or "BLE write failed",

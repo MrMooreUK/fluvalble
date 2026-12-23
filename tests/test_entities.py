@@ -1022,6 +1022,27 @@ def test_all_zero_request_after_effect_off_forgets_the_mix():
     asyncio.run(scenario())
 
 
+def test_the_mix_survives_an_on_that_the_light_reports_as_dark():
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        send = device._async_send_packet.side_effect
+
+        async def dark(packet):
+            device.decode_update_packet(_classic_manual_state(0, [0, 0, 0, 0], power=False))
+            return await send(packet)
+
+        device._async_send_packet.side_effect = dark
+        await entity.async_turn_on()
+        device._async_send_packet.side_effect = send
+        packets.clear()
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("path", ["light", "switch", "effect_again", "dark_readback"])
 def test_plain_on_after_effect_off_restores_the_users_mix(path):
     async def scenario():
