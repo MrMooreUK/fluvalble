@@ -1483,6 +1483,50 @@ def test_a_refused_schedule_leaves_the_preview_running(transport):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_a_refused_preview_leaves_the_preview_running(transport):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_start_preview("automatic")
+        generation = device._command_generation
+        await asyncio.sleep(0)
+        device.client.sent.clear()
+        with pytest.raises(ValueError, match="Select Professional mode"):
+            await device.async_start_preview("professional")
+        assert device.preview_running and not device.client.sent and device._command_generation == generation
+        # One that is accepted takes the light over.
+        await device.async_start_preview("automatic")
+        assert device.preview_running and device._command_generation == generation + 1
+        stop = _PREVIEW_FRAMES[transport][1] if transport in _PREVIEW_FRAMES else _CLASSIC_STOP
+        assert device.client.sent[0] == stop
+        await device.async_stop_preview()
+
+    asyncio.run(run())
+
+
+def test_a_refused_preview_does_not_interrupt_a_transition():
+    async def run():
+        device = _storing_device("facebd", mode=0)
+        device.client.state.update({104: True, 109: 0, 110: 20, 111: 20, 112: 20, 113: 20})
+        await device.async_refresh_state()
+        go, waiting = asyncio.Event(), asyncio.Event()
+
+        async def hold(_seconds):
+            waiting.set()
+            await go.wait()
+
+        with patch("custom_components.fluvalble.core.device.asyncio.sleep", hold):
+            ramp = asyncio.create_task(device.async_set_channels({"channel_1": 75}, transition=120))
+            await waiting.wait()
+            with pytest.raises(ValueError, match="Automatic or Professional"):
+                await device.async_start_preview()
+            go.set()
+            assert await ramp
+        assert device.values["channel_1"] == 75 and device.diagnostics["status"] != "transition_interrupted"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("transport", ["facebd", "classic4"])
 def test_a_preview_stop_the_light_refused_is_sent_again(transport):
     async def run():
@@ -1700,6 +1744,39 @@ def test_a_change_of_only_the_day_colours_counts(transport, when):
             await async_save_schedule(device, "auto", {**baseline, "day_levels": [80] * lamp.count}, baseline=baseline)
         assert len(lamp.sent) == (when == "after the readback")
         assert device.values["native_auto_schedule"]["day_levels"] == [79] * lamp.count
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("save", ["card", "action"])
+@pytest.mark.parametrize("transport", ["classic4", "facebd", "mqtt", "spp"])
+def test_timed_effects_that_turned_unreadable_are_not_replaced(transport, save):
+    async def run():
+        device = _storing_device(transport)
+        lamp, send = device.client, device.client.send_now
+        await device.async_refresh_state(schedule="native_effect_schedule")
+        baseline = _normalize_effect_schedule(device.values["native_effect_schedule"])
+        assert baseline == []
+
+        async def overtaken(data, **options):
+            unknown = bytes((0x82, 21, 0, 21, 30, 99))  # an effect no light has
+            if lamp.classic:
+                lamp.effect = unknown
+                await lamp.request_state()
+            else:
+                key = 15 if transport == "spp" else 123
+                lamp.state[key] = unknown
+                _notify(lamp, key)
+            return await send(data, **options)
+
+        lamp.send_now = overtaken
+        window = {**_THUNDER, "enabled": True}
+        with pytest.raises((ValueError, HomeAssistantError), match="cannot be read"):
+            if save == "card":
+                await async_save_schedule(device, "effects", [window], baseline=baseline)
+            else:
+                await _act(device, "set_native_effect_schedule", windows=[window])
+        assert not lamp.sent and device.values["native_effect_schedule"] is None
 
     asyncio.run(run())
 

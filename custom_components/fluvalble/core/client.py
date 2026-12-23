@@ -144,6 +144,9 @@ class Client:
         self._state_update_event = asyncio.Event()
         self._state_fragment_event = asyncio.Event()
         self._observed_state: dict[int, object] = {}
+        # A report whose first notification came before the read was sent does not answer it.
+        self._read_restart: Callable[[], None] | None = None
+        self._frame_predates_read = False
         self.last_error: str | None = None
         self.last_write_targets: list[str] = []
         self.last_write_verified = False
@@ -475,6 +478,13 @@ class Client:
             self._state_fragment_event.set()
         return updated
 
+    def _dispatch_frame(self, data: bytes) -> None:
+        """Apply a report put together from notifications; one begun before the running read restarts it."""
+        early, self._frame_predates_read = self._frame_predates_read, False
+        self._dispatch_update(data)
+        if early and self._read_restart is not None:
+            self._read_restart()
+
     def notify_callback(self, sender: BleakGATTCharacteristic, data: bytearray):
         """Handle packets sent by the Fluval."""
         if self.raw_facebd:
@@ -498,11 +508,13 @@ class Client:
                     and protocol.decode_cbor_update(payload) is not None
                 ):
                     self.raw_receive_buffer = b""
+                    self._frame_predates_read = False
                     self._dispatch_update(payload)
                     return
                 self.raw_receive_buffer += payload
             elif payload.startswith(bytes((protocol.SPP_STATUS_HEADER,))):
                 self.raw_receive_buffer = payload
+                self._frame_predates_read = False
             else:
                 # Retain compatibility with a controller that sends a complete
                 # bare CBOR map rather than the documented D2 status frame.
@@ -522,7 +534,7 @@ class Client:
 
             complete = self.raw_receive_buffer
             self.raw_receive_buffer = b""
-            self._dispatch_update(complete)
+            self._dispatch_frame(complete)
             return
 
         decrypted = decrypt(data)
@@ -532,6 +544,7 @@ class Client:
         # 0x68 frame, appends every chunk, and acts only once parsing succeeds.
         if decrypted[0] == 0x68:
             self.receive_buffer = b""
+            self._frame_predates_read = False
         elif not self.receive_buffer:
             return
         self.receive_buffer += decrypted
@@ -543,7 +556,7 @@ class Client:
         payload = self.receive_buffer
         self.receive_buffer = b""
         _LOGGER.debug("Got all data: %s ", to_hex(payload))
-        self._dispatch_update(payload)
+        self._dispatch_frame(payload)
 
     async def _connect(self):
         """Connect to the Fluval and subscribe to notifications."""
@@ -777,7 +790,7 @@ class Client:
     ) -> bool:
         """Read current controller state and optionally verify requested values.
 
-        before_read runs when the read starts; a report that came earlier does not answer it.
+        before_read runs right before the query is sent; a report that came or began earlier does not answer it.
         """
         client = await self._ensure_client()
         if not self.raw_facebd and self._classic_read_superseded:
@@ -794,55 +807,63 @@ class Client:
                 return False
         if self.spp_transport or not self.raw_facebd:
             await self._wait_for_command_gap()
-        self._state_update_event.clear()
-        self._state_fragment_event.clear()
-        self._observed_state = {}
-        if before_read is not None:
-            before_read()
-        observed = False
-
         if self.wake_read_uuid:
             with contextlib.suppress(BleakError):
                 await client.read_gatt_char(self.wake_read_uuid)
 
-        if self.spp_transport:
-            await self._write_packet(
-                self.command_write_uuid,
-                protocol.SPP_READ_PARAMS_PACKET,
-            )
-            self.last_command_at = time.time()
-        elif self.raw_facebd and self.notify_uuid:
-            # Read every available FACEBD state char. Some controllers return
-            # only a wake byte on facebd81 and the real CBOR map on facebd80/02.
-            for read_uuid in self.state_read_uuids or [self.notify_uuid]:
-                try:
-                    data = await client.read_gatt_char(read_uuid)
-                except BleakError as err:
-                    _LOGGER.debug("Fluval state read failed from %s", read_uuid, exc_info=err)
-                    continue
-                _LOGGER.debug("Read Fluval state from %s: %s", read_uuid, to_hex(data))
-                observed = self._dispatch_update(bytes(data)) or observed
-        elif self.init_write_uuid:
-            await self._write_packet(self.init_write_uuid, protocol.old_read_params_packet())
-            self.last_command_at = time.time()
+        def start() -> None:
+            self._state_update_event.clear()
+            self._state_fragment_event.clear()
+            self._observed_state = {}
+            if before_read is not None:
+                before_read()
 
-        event = self._state_fragment_event if state_validator is not None else self._state_update_event
+        start()
+        self._read_restart = start
+        self._frame_predates_read = bool(self.receive_buffer or self.raw_receive_buffer)
+        observed = False
+        try:
+            if self.spp_transport:
+                await self._write_packet(
+                    self.command_write_uuid,
+                    protocol.SPP_READ_PARAMS_PACKET,
+                )
+                self.last_command_at = time.time()
+            elif self.raw_facebd and self.notify_uuid:
+                # Read every available FACEBD state char. Some controllers return
+                # only a wake byte on facebd81 and the real CBOR map on facebd80/02.
+                for read_uuid in self.state_read_uuids or [self.notify_uuid]:
+                    try:
+                        data = await client.read_gatt_char(read_uuid)
+                    except BleakError as err:
+                        _LOGGER.debug("Fluval state read failed from %s", read_uuid, exc_info=err)
+                        continue
+                    _LOGGER.debug("Read Fluval state from %s: %s", read_uuid, to_hex(data))
+                    observed = self._dispatch_update(bytes(data)) or observed
+            elif self.init_write_uuid:
+                await self._write_packet(self.init_write_uuid, protocol.old_read_params_packet())
+                self.last_command_at = time.time()
 
-        def complete() -> bool:
-            return (
-                (observed or event.is_set())
-                and self._state_matches(expected_state)
-                and (state_validator is None or state_validator(self.observed_state))
-            )
+            event = self._state_fragment_event if state_validator is not None else self._state_update_event
 
-        # A valid partial notification is not necessarily the requested state.
-        # Keep collecting until all prerequisites match or the deadline expires.
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(STATE_NOTIFY_TIMEOUT if timeout is None else timeout):
-                while not complete():
-                    event.clear()
-                    await event.wait()
-        return complete()
+            def complete() -> bool:
+                return (
+                    (observed or event.is_set())
+                    and self._state_matches(expected_state)
+                    and (state_validator is None or state_validator(self.observed_state))
+                )
+
+            # A valid partial notification is not necessarily the requested state.
+            # Keep collecting until all prerequisites match or the deadline expires.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(STATE_NOTIFY_TIMEOUT if timeout is None else timeout):
+                    while not complete():
+                        event.clear()
+                        await event.wait()
+            return complete()
+        finally:
+            if self._read_restart is start:
+                self._read_restart = None
 
     @property
     def observed_state(self) -> dict[int, object]:

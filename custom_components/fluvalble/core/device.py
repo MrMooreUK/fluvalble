@@ -354,7 +354,8 @@ class Device:
 
         The light only plays the schedule of its current mode; expected_mode refuses any other.
         """
-        async with self.command_transaction():
+        # A refused preview leaves a running transition or preview alone.
+        async with self.command_transaction(supersede_transition=False):
             if not await self._async_prepare_command(refresh_state=True) or self.client is None:
                 raise ValueError(self.command_error_message())
             mode = self.values.get("mode")
@@ -364,16 +365,17 @@ class Device:
                 raise ValueError(
                     f"Select {expected_mode.capitalize()} mode on the light before previewing this schedule"
                 )
+            current = self._uses_wifi_protocol() or self._uses_spp_protocol()
+            curve = () if current else await self._async_read_preview_curve(mode)
+            # A stop the light did not take is sent again by the next command; the new start replaces that preview.
+            await self.async_supersede()
             self.cancel_channel_mode_restore()
-            curve: tuple[tuple[int, tuple[int, ...]], ...] = ()
-            if self._uses_wifi_protocol() or self._uses_spp_protocol():
+            if current:
                 # A refused or cancelled start may still have reached the light.
                 self._preview_stop_owed = True
                 self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(0), mode)
                 if self._preview_stop_owed:
                     raise ValueError(self.command_error_message())
-            else:
-                curve = await self._async_read_preview_curve(mode)
             self._preview_task = asyncio.create_task(self._async_run_preview(curve, mode))
 
     async def async_stop_preview(self, *, always: bool = False) -> bool:
@@ -942,6 +944,13 @@ class Device:
                 "native_schedule_readback_at": datetime.now(UTC).isoformat(),
             }
         )
+        return True
+
+    def _forget_effect_schedule(self) -> bool:
+        """The light reported timed effects that cannot be read, so what was read before no longer holds."""
+        if self.values.get("native_effect_schedule") is None:
+            return False
+        self.values["native_effect_schedule"] = None
         return True
 
     def numbers(self) -> list[str]:
@@ -3145,12 +3154,11 @@ class Device:
                 updated = self._merge_schedule_fields(data, name, fields, decode) or updated
             if isinstance(record := data.get(protocol.WIFI_SCHEDULED_EFFECT_KEY), bytes):
                 self.effect_record = record
+            effect_schedule = protocol.decode_wifi_effect_schedule(data)
+            if effect_schedule is None and protocol.WIFI_SCHEDULED_EFFECT_KEY in data:
+                updated = self._forget_effect_schedule() or updated
             updated = (
-                self._record_native_effect_schedule_readback(
-                    protocol_name="facebd",
-                    windows=protocol.decode_wifi_effect_schedule(data),
-                )
-                or updated
+                self._record_native_effect_schedule_readback(protocol_name="facebd", windows=effect_schedule) or updated
             )
 
         if updated:
@@ -3226,6 +3234,8 @@ class Device:
             data,
             maximum_effect_id=product.native_effect_count if product is not None else 4,
         )
+        if effect_schedule is None and protocol.SPP_EFFECT_SCHEDULE_KEY in data:
+            updated = self._forget_effect_schedule() or updated
         if self._record_native_effect_schedule_readback(
             protocol_name="spp",
             windows=effect_schedule,

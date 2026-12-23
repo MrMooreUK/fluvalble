@@ -219,6 +219,61 @@ async def test_a_report_from_before_the_read_does_not_answer_it(transport, produ
     assert await device._async_prepare_command(refresh_state=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport,product", [("classic", 328), ("spp", 545)])
+@pytest.mark.parametrize("early", ["its first part", "all of it, during the wake read"])
+async def test_a_report_begun_before_the_query_does_not_answer_it(transport, product, early):
+    from custom_components.fluvalble.core import encryption
+
+    device, client, _ = _classic_power_fixture(product)
+    if transport == "spp":
+        device._uses_spp_protocol = lambda: True
+        client.raw_facebd = client.spp_transport = True
+        client.command_write_uuid = "0000fff2-0000-1000-8000-00805f9b34fb"
+    client.request_state = type(client).request_state.__get__(client)
+    client.ensure_connected = AsyncMock(return_value=True)
+    client.wake_read_uuid = "wake"
+    client.client.read_gatt_char = AsyncMock()
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    count = len(device.numbers())
+    if transport == "classic":
+        auto = bytes((6, 0, 6, 30)) + bytes(count) + bytes((20, 0, 20, 30)) + bytes(count + 3 + 6)
+        parts = encryption.encode_message_chunks(protocol.old_packet(bytes((0x68, 5, 1)) + auto), key=0xA7)
+    else:
+        fields = {
+            1: 1,
+            8: bytes((6, 0, 30)),
+            9: bytes((20, 30, 30)),
+            10: b"\xff\xff",
+            11: bytes(count),
+            12: bytes(count),
+        }
+        packet = b"\xd2" + protocol.cbor_map(fields)
+        parts = (packet[:20], packet[20:])
+    assert len(parts) > 1
+
+    def notify(*chunks):
+        for chunk in chunks:
+            client.notify_callback(None, bytearray(chunk))
+
+    async def read_schedule():
+        with patch("custom_components.fluvalble.core.client.STATE_NOTIFY_TIMEOUT", 0.01):
+            return await device.async_refresh_state(schedule="native_auto_schedule", modes=("automatic",))
+
+    if early == "its first part":
+        notify(parts[0])
+        client._write_packet.side_effect = lambda *_: notify(*parts[1:])
+    else:
+        client.client.read_gatt_char.side_effect = lambda _uuid: notify(*parts)
+    assert not await read_schedule()
+    # The report is applied all the same; it only is not the answer.
+    assert device.values["mode"] == "automatic" and device.values["native_auto_schedule"]
+    assert client._read_restart is None
+    client.client.read_gatt_char.side_effect = None
+    client._write_packet.side_effect = lambda *_: notify(*parts)
+    assert await read_schedule()
+
+
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
     from custom_components.fluvalble.core.client import MAX_CLASSIC_RECEIVE_BUFFER
     from custom_components.fluvalble.core.encryption import encrypt
@@ -895,6 +950,82 @@ def test_dst_switch_appears_once_after_late_transport_resolution_and_unsubscribe
         assert added[0]._attr_available
         runtime.unload_callbacks[0]()
         assert not d.updates_component
+
+
+_UNIDENTIFIED = {"service_uuids": ["0000fff0-0000-1000-8000-00805f9b34fb"], "service_data": {}, "rssi": -60}
+_PRODUCT_545 = {65535: bytes(8) + bytes.fromhex("0221")}
+
+
+@pytest.mark.asyncio
+async def test_preset_scenes_appear_once_after_late_identification_and_unsubscribe():
+    from custom_components.fluvalble import scene
+    from custom_components.fluvalble.core.device import Device
+
+    ble = SimpleNamespace(name="Fluval Mesh_ABCD", address="AA:BB:CC:DD:EE:FF", details={})
+    advert = SimpleNamespace(**_UNIDENTIFIED, manufacturer_data={})
+    d = Device("Offline test", config_data={"mac": ble.address})
+    d.client = SimpleNamespace(command_write_uuid=None, device=ble, spp_transport=False)
+    d.update_ble(ble, advert)
+    runtime = FluvalRuntimeData(device=d)
+    entry = SimpleNamespace(async_on_unload=MagicMock())
+    added = []
+    with patch("custom_components.fluvalble.scene.require_entry_runtime_data", return_value=runtime):
+        await scene.async_setup_entry(None, entry, added.extend)
+        assert not added
+        advert.manufacturer_data = _PRODUCT_545
+        for _ in range(2):
+            d.update_ble(ble, advert)
+        assert [entity.attr for entity in added] == [f"manual_preset_{slot}" for slot in range(1, 5)]
+        runtime.unload_callbacks[0]()
+        assert not d.updates_component
+
+
+@pytest.mark.asyncio
+async def test_preset_scenes_appear_for_a_light_first_heard_and_identified_after_setup(monkeypatch):
+    import custom_components.fluvalble as integration
+    from custom_components.fluvalble import manual_settings, scene
+
+    address = "AA:BB:CC:DD:EE:FF"
+    entry = SimpleNamespace(
+        entry_id="late",
+        title="Tank",
+        unique_id=address,
+        data={"mac": address},
+        options={},
+        runtime_data=None,
+        async_on_unload=MagicMock(),
+    )
+    added = []
+
+    async def forward(entry, _platforms):
+        await scene.async_setup_entry(hass, entry, added.extend)
+
+    hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
+    for helper in (
+        "_migrate_legacy_registry_entries",
+        "_sync_connection_diagnostic_registry_entries",
+        "_cleanup_duplicate_devices",
+        "_stop_preview_with_home_assistant",
+        "_sync_product_identity",
+        "_sync_firmware_version_to_device_registry",
+        "_register_legacy_options_reload",
+    ):
+        monkeypatch.setattr(integration, helper, MagicMock())
+    monkeypatch.setattr(manual_settings, "async_manual_settings_storage", AsyncMock(return_value=MagicMock()))
+    listen = MagicMock(return_value=lambda: None)
+    monkeypatch.setattr(integration.bluetooth, "async_register_callback", listen)
+
+    assert await integration.async_setup_entry(hass, entry)
+    heard = listen.call_args.args[1]
+    ble = SimpleNamespace(name="Fluval Mesh_ABCD", address=address, details={})
+    info = SimpleNamespace(
+        device=ble, advertisement=SimpleNamespace(**_UNIDENTIFIED, manufacturer_data={}), source=None
+    )
+    heard(info, None)
+    assert entry.runtime_data.device is not None and not added
+    info.advertisement.manufacturer_data = _PRODUCT_545
+    heard(info, None)
+    assert [entity.attr for entity in added] == [f"manual_preset_{slot}" for slot in range(1, 5)]
 
 
 def test_product_281_uses_active_apk_reef_labels_and_spectrum():
