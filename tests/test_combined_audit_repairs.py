@@ -914,6 +914,27 @@ async def test_a_level_packet_answered_with_the_state_from_before_it_is_read_aga
     assert device._channel_values() == [40] * 4 and device.effect_off_mix is None
 
 
+@pytest.mark.asyncio
+async def test_an_effect_refused_for_an_unanswered_read_still_shows_the_manual_mode_the_light_took():
+    device, client, _ = _classic_power_fixture(328)
+    client._session_initialized = True
+    device.values.update(mode="automatic", led_on_off=True)
+    device.async_refresh_state = AsyncMock(return_value=False)
+    assert not await device.async_set_effect("Full moon")
+    assert device.diagnostics["status"] == "manual_channels_unavailable"
+    # The schedule no longer runs on the light; Home Assistant must not go on showing Automatic.
+    assert device.values["mode"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_levels_sent_are_kept_when_the_read_after_an_old_answer_is_not_answered():
+    device = make_device(328, "classic")
+    report(device, "classic", [10] * 4)
+    device.async_refresh_state = AsyncMock(return_value=False)
+    await device._async_reread_levels(dict.fromkeys(device.numbers(), 70))
+    assert device._channel_values() == [70] * 4
+
+
 def _spp_link(levels):
     """A 545 on a fake link, its fields, and a second link for a reconnect."""
     from custom_components.fluvalble.core.device import Device

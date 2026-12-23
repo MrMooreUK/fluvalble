@@ -1385,6 +1385,9 @@ class Device:
                 if classic and not self._fresh_manual_bank(revisions):
                     # The mode stays as it was, so another attempt reads again.
                     if not await self.async_refresh_state(manual=True):
+                        # The light took the Manual packet; its schedule no longer runs.
+                        if self._control_readback_revision["mode"] == revisions["mode"]:
+                            self.values["mode"] = "manual"
                         self._set_diagnostic_error(
                             "manual_channels_unavailable", "Unable to read current Manual channels"
                         )
@@ -1875,8 +1878,12 @@ class Device:
         First-generation lights can answer a level packet with their state from before it.
         """
         if always or any(self.values.get(channel) != value for channel, value in sent.items()):
+            read = False
             with contextlib.suppress(TimeoutError, BleakError):
-                await self.async_refresh_state(manual=True)
+                read = await self.async_refresh_state(manual=True)
+            if not read:
+                # Unanswered: what was sent is the best that is known.
+                self.values.update(sent)
 
     async def _async_remember_manual(self, expected, revisions) -> None:
         """Retain only a fully confirmed user-commanded bank."""
