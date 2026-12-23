@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="images/logo.png" alt="Fluval BLE — Aquarium LED lighting for Home Assistant" width="760"/>
+  <img src="images/logo.png" alt="Fluval BLE: aquarium LED lighting for Home Assistant" width="760"/>
 </p>
 
 <p align="center">
