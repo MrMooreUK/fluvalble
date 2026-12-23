@@ -1809,11 +1809,15 @@ class Device:
         return self._current_manual_bank() is not None
 
     async def _async_confirm_manual(self, expected, revisions) -> bool:
-        """Require a complete fresh Manual report, not optimistic command values."""
+        """Require a complete fresh Manual report from one connection, not optimistic command values."""
+        if revisions.get("losses", self.connection_losses) != self.connection_losses:
+            # What the light reported before the connection was lost does not add up with what it reports after.
+            revisions = self._report_counts()
 
         def confirmed():
             return (
-                self.values.get("mode") == "manual"
+                revisions.get("losses", self.connection_losses) == self.connection_losses
+                and self.values.get("mode") == "manual"
                 and self._control_readback_revision["mode"] > revisions.get("mode", 0)
                 and all(
                     self._control_readback_revision[channel] > revisions.get(channel, 0)
@@ -2118,14 +2122,14 @@ class Device:
             handler()
         return ok and effect_cleared
 
+    def _on_in_manual_without_effect(self) -> bool:
+        return bool(
+            self.values.get("led_on_off") and self.values.get("mode") == "manual" and not self.values.get("effect")
+        )
+
     def _awaits_effect_off_mix(self) -> bool:
         """The light is on in Manual mode, dark, and runs no effect: the remembered mix can be written."""
-        return bool(
-            self.values.get("led_on_off")
-            and self.values.get("mode") == "manual"
-            and not self.values.get("effect")
-            and not any(self._channel_values())
-        )
+        return self._on_in_manual_without_effect() and not any(self._channel_values())
 
     async def _async_restore_effect_off_mix(self) -> bool:
         """Write the pre-effect mix after power On; staging it while off does not survive."""
@@ -2139,7 +2143,8 @@ class Device:
         for channel in self.numbers():
             if self._control_readback_revision[channel] == revisions[channel]:
                 self.values[channel] = mix[channel]
-        if any(self._channel_values()):  # a light that still reports itself dark gets the mix at the next On
+        # A light that reports itself dark, off or running an effect gets the mix at the next On.
+        if self._on_in_manual_without_effect() and any(self._channel_values()):
             self.effect_off_mix = None
         return True
 
@@ -2573,11 +2578,15 @@ class Device:
         return ok
 
     def _state_current(self) -> bool:
-        """False on a connection the light's state was not read on: a check of what it reported does not hold there."""
+        """False when a check of what the light reported does not hold: not read on this connection, or a report dropped."""
         return bool(getattr(self.client, "state_current", True))
 
     def _report_counts(self) -> dict[str, int]:
-        return {**self._control_readback_revision, "effect": self._effect_readback_revision}
+        return {
+            **self._control_readback_revision,
+            "effect": self._effect_readback_revision,
+            "losses": self.connection_losses,
+        }
 
     def _mark_send(self) -> dict[str, int]:
         """Count the light's reports so far, for the packet sent next.
@@ -2618,7 +2627,7 @@ class Device:
         expected_state = self._expected_state_for_packet(packet)
         if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=leaving):
             if lost:
-                client.last_error = "The connection to the light was lost before the command was sent. Try again"
+                client.last_error = "Home Assistant lost track of the light before the command was sent. Try again"
             self._set_diagnostic_error(
                 "write_failed",
                 client.last_error or "BLE write failed",

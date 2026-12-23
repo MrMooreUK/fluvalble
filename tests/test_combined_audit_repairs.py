@@ -345,7 +345,7 @@ async def test_a_reply_cut_short_does_not_swallow_the_next_reply():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ended", ["dropped", "closed", "replaced"])
+@pytest.mark.parametrize("ended", ["dropped", "closed", "replaced", "closed without notice"])
 async def test_a_read_fails_when_its_connection_ended(ended):
     from custom_components.fluvalble.core import client as client_module
     from tests.test_client import _FakeGattClient, _plant_pro_characteristics
@@ -353,6 +353,7 @@ async def test_a_read_fails_when_its_connection_ended(ended):
     client = _make_client()
     client.ping = MagicMock()
     client.update_callback = MagicMock(return_value=True)
+    status = client.status_callback = MagicMock()
     old = client.client = _FakeGattClient(_plant_pro_characteristics())
     new = _FakeGattClient(_plant_pro_characteristics())
     new.start_notify = AsyncMock()
@@ -368,15 +369,21 @@ async def test_a_read_fails_when_its_connection_ended(ended):
             await client._safe_disconnect()
         else:
             old.is_connected = False  # and nothing has said so yet
-            await client._ensure_client()
+            if ended == "replaced":
+                await client._ensure_client()
 
     old.write_gatt_char = answer_then_end
     new.on_write = lambda *_: client.notify_callback(None, reply)
     with patch.object(client_module, "establish_connection", AsyncMock(return_value=new)):
         assert not await client.request_state()
+        if ended == "closed without notice":
+            client._session_initialized = True
+            assert not client.state_current  # whatever was read on it, the connection is closed
         # The same answer on a connection that stays up is taken.
         assert await client.request_state()
     assert client.update_callback.call_count == 2
+    # Whoever read the light on the old connection is told it is gone, also when no callback said so.
+    assert [call.args for call in status.call_args_list] == [(False,), (True,)]
 
 
 @pytest.mark.asyncio
@@ -406,9 +413,9 @@ async def test_a_check_of_what_the_light_reported_is_not_made_on_a_new_connectio
     if command == "start the effect":
         assert not await device.async_set_effect("Full moon")
         assert not sent and not device.values["effect"] and not device.effect_off_mix
-        assert "connection to the light was lost" in device.command_error_message()
+        assert "lost track of the light" in device.command_error_message()
     elif command == "restore the mix":
-        with pytest.raises(HomeAssistantError, match="connection to the light was lost"):
+        with pytest.raises(HomeAssistantError, match="lost track of the light"):
             await light.async_turn_on()
         assert sent == [protocol.old_switch_packet(True).hex()] and device.effect_off_mix == mix
     else:
@@ -467,6 +474,7 @@ async def test_a_report_begun_before_a_packet_left_does_not_say_what_the_packet_
     )
     sent = []
     split = False
+    shows = _classic_manual_state(9, levels)
 
     def gap():
         if split and not sent:
@@ -477,17 +485,134 @@ async def test_a_report_begun_before_a_packet_left_does_not_say_what_the_packet_
         if split and len(sent) == 1:
             client.notify_callback(None, last)
 
+    def read(*_args, **_kwargs):
+        # What the dropped report said beyond the packet is lost, so the next command reads the light.
+        assert client._dispatch_update(shows)
+        return True
+
     client._wait_for_command_gap.side_effect = gap
     client._write_packet.side_effect = write
+    client.request_state.side_effect = read
+    client._classic_primed = True
     split = command == "start the effect"
     assert await device.async_set_effect("Full moon")
     assert device.values["effect"] == "Full moon"
+    assert client.state_current is not split
     sent.clear()
     split = command == "clear the effect"
     await light.async_turn_off()
     assert device._channel_values() == [0, 0, 0, 0]
+    assert client.state_current is not split
+    shows = _classic_manual_state(0, [0] * 4, power=False)
     await light.async_turn_on()
     assert sent[-1] == protocol.old_all_zone_packet(levels).hex()
+    assert client.state_current
+
+
+@pytest.mark.asyncio
+async def test_an_effect_is_not_started_after_a_report_was_dropped():
+    from custom_components.fluvalble.core import encryption
+    from tests.test_entities import _classic_manual_state
+
+    device, client, _ = _classic_power_fixture(328)
+    client._session_initialized = True
+    assert client._dispatch_update(_classic_manual_state(0, [20, 40, 60, 80], power=False))
+    # The light went to Automatic; its report comes in two notifications, around the power packet.
+    auto = bytes((6, 0, 6, 30)) + bytes(4) + bytes((20, 0, 20, 30)) + bytes(4 + 3 + 6)
+    first, last = encryption.encode_message_chunks(protocol.old_packet(bytes((0x68, 5, 1)) + auto), key=0xA7)
+    sent = []
+
+    def gap():
+        if not sent:
+            client.notify_callback(None, first)
+
+    def write(_uuid, packet):
+        sent.append(packet.hex())
+        if len(sent) == 1:
+            client.notify_callback(None, last)
+
+    client._wait_for_command_gap.side_effect = gap
+    client._write_packet.side_effect = write
+    assert not await device.async_set_effect("Full moon")
+    assert sent == [protocol.old_switch_packet(True).hex()]
+    assert "lost track of the light" in device.command_error_message()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["the mode", "the schedule"])
+async def test_a_schedule_is_not_written_after_a_report_was_dropped(changed):
+    from custom_components.fluvalble.core import client as client_module
+    from custom_components.fluvalble.core.device import Device
+    from custom_components.fluvalble.core.schedule_colours import editor_schedule
+    from custom_components.fluvalble.schedule_editor import async_save_schedule
+    from tests.test_client import _FakeGattClient, _plant_pro_characteristics
+
+    device = Device("test", config_data={"mac": "AA:BB:CC:DD:EE:FF", "product_id": 545})
+    client = device.client = _make_client()
+    client.ping = MagicMock()
+    device._async_ensure_client = AsyncMock(return_value=True)
+    client.update_callback = device.decode_update_packet
+    client.status_callback = device.set_connected
+    client.state_validator = device._initial_state_complete
+    gatt = client.client = _FakeGattClient(_plant_pro_characteristics())
+    await client._resolve_characteristics()
+    client._session_initialized = True
+    device.set_connected(True)
+    fields = {1: 1, 2: True, 3: 1, 4: 2, 5: 3, 6: 4, 7: 5, 8: bytes((6, 0, 30)), 9: bytes((20, 30, 30))}
+    fields.update({10: b"\xff\xff", 11: bytes(5), 12: bytes(5)})
+    baseline = editor_schedule(protocol.decode_spp_auto_schedule(fields))
+    written = []
+
+    def notify(data):
+        for start in range(0, len(data), 20):
+            client.notify_callback(None, bytearray(data[start : start + 20]))
+
+    def report():
+        return b"\xd2" + protocol.cbor_map(fields)
+
+    def change():
+        fields.update({1: 0} if changed == "the mode" else {11: bytes([79] * 5)})
+        notify(report()[:20])
+
+    def on_write(_uuid, data, _response):
+        if data == protocol.SPP_READ_PARAMS_PACKET:
+            notify(report())
+            if device.preview_running:
+                asyncio.get_running_loop().call_soon(change)
+            return
+        command = protocol.decode_cbor_update(data)
+        if command == {51: 1439}:
+            notify(report()[20:])  # the rest of the report comes as the preview stop leaves
+        elif 11 in command:
+            written.append(command)
+
+    gatt.on_write = on_write
+    with patch.object(client_module, "POST_WRITE_STATE_DELAY", 0.01):
+        await device.async_start_preview()
+        await asyncio.sleep(0)
+        with pytest.raises(ValueError, match="lost track of the light"):
+            await async_save_schedule(device, "auto", dict(baseline, day_levels=[80] * 5), baseline=baseline)
+        if device.preview_running:
+            await device.async_stop_preview()
+    assert not written and not client.state_current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [False, True])
+async def test_reports_from_two_connections_do_not_confirm_a_level_write_together(lost):
+    device = make_device(545, "spp")
+    mark = device._report_counts()
+
+    def part(fields):
+        assert device.decode_update_packet(b"\xd2" + protocol.cbor_map(fields))
+        return True
+
+    part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50})
+    if lost:
+        device.set_connected(False)
+    device.async_refresh_state = AsyncMock(side_effect=lambda: part({7: 50, 14: 0}))
+    # On one connection the parts add up; read again after a loss, the light must report every level itself.
+    assert await device._async_confirm_manual(dict.fromkeys(device.numbers(), 50), mark) is not lost
 
 
 @pytest.mark.asyncio
@@ -497,6 +622,7 @@ async def test_a_report_begun_before_a_command_is_dropped_and_a_later_one_applie
 
     _, client, _ = _classic_power_fixture(328 if transport == "classic" else 545)
     client.update_callback = MagicMock(return_value=True)
+    client._session_initialized = True
     if transport == "classic":
         chunks = encryption.encode_message_chunks(_old_manual_status([200] * 4))
         client._classic_read_sent = client._classic_read_pending = True
@@ -511,13 +637,16 @@ async def test_a_report_begun_before_a_command_is_dropped_and_a_later_one_applie
     client.notify_callback(None, chunks[1])
     client.update_callback.assert_not_called()
     assert not client.receive_buffer and not client.raw_receive_buffer
+    # What the light reported there is not known, so nothing may go by the state read before.
+    assert not client.state_current
     if transport == "classic":
-        # The read that report answered is over, and the report was no state read on this connection.
+        # The read that report answered is over.
         assert not client._classic_read_pending and client._classic_read_drained.is_set()
-        assert not client._session_initialized
     for chunk in chunks:
         client.notify_callback(None, chunk)
     client.update_callback.assert_called_once()
+    # A first-generation report after a read is the whole state; a current light is read again.
+    assert client.state_current is (transport == "classic")
 
 
 @pytest.mark.asyncio
@@ -559,6 +688,30 @@ async def test_the_mix_is_kept_until_the_light_is_on_without_an_effect(reported)
         await light.async_turn_on()
         assert sent[-1] == protocol.old_all_zone_packet(levels).hex()
         assert device.effect_off_mix is None and device._channel_values() == levels
+
+
+@pytest.mark.asyncio
+async def test_the_mix_is_kept_when_the_light_reports_an_effect_while_it_is_written():
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    assert client._dispatch_update(_classic_manual_state(0, levels))
+    assert await device.async_set_effect("Full moon")
+    await light.async_turn_off()
+    sent = []
+
+    def write(_uuid, packet):
+        sent.append(packet.hex())
+        if len(sent) == 2:  # the mix: the light shows an effect at these levels instead
+            assert client._dispatch_update(_classic_manual_state(9, levels))
+
+    client._write_packet.side_effect = write
+    await light.async_turn_on()
+    assert sent == [protocol.old_switch_packet(True).hex(), protocol.old_all_zone_packet(levels).hex()]
+    assert device.values["effect"] == "Full moon"
+    assert device.effect_off_mix == dict(zip(device.numbers(), levels))
 
 
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
@@ -622,7 +775,7 @@ def test_facebd_schedule_read_combines_only_maps_from_same_request(schedule, lef
         mode = 1 if schedule == "native_auto_schedule" else 2
         head = {103: mode, **left}
         responses = AsyncMock(side_effect=[protocol.cbor_map(fields) for fields in (head, {}, {}, right, head, right)])
-        client._ensure_client = AsyncMock(return_value=SimpleNamespace(read_gatt_char=responses))
+        client._ensure_client = AsyncMock(return_value=SimpleNamespace(read_gatt_char=responses, is_connected=True))
         with patch("custom_components.fluvalble.core.client.STATE_NOTIFY_TIMEOUT", 0.01):
             target = "active" if active else schedule
             assert not await device.async_refresh_state(schedule=target)
@@ -647,7 +800,8 @@ def test_facebd_split_notifications_wake_waiting_schedule_read():
         client.notify_uuid = "notify"
         client.ensure_connected = AsyncMock(return_value=True)
         # The GATT read itself contributes no decoded state.
-        client._ensure_client = AsyncMock(return_value=SimpleNamespace(read_gatt_char=AsyncMock(return_value=b"\x00")))
+        gatt = SimpleNamespace(read_gatt_char=AsyncMock(return_value=b"\x00"), is_connected=True)
+        client._ensure_client = AsyncMock(return_value=gatt)
         waiting = asyncio.Queue()
 
         def signal_wait(event):
