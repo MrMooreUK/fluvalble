@@ -772,9 +772,13 @@ class Client:
         expected_state: dict[int, object] | None = None,
         *,
         state_validator: Callable[[dict[int, object]], bool] | None = None,
+        before_read: Callable[[], None] | None = None,
         timeout: float | None = None,
     ) -> bool:
-        """Read current controller state and optionally verify requested values."""
+        """Read current controller state and optionally verify requested values.
+
+        before_read runs when the read starts; a report that came earlier does not answer it.
+        """
         client = await self._ensure_client()
         if not self.raw_facebd and self._classic_read_superseded:
             # Do not overlap a fresh read with an untagged pre-power reply.
@@ -788,9 +792,13 @@ class Client:
             current_client = self.client
             if current_client is None or not current_client.is_connected or current_client is not client:
                 return False
+        if self.spp_transport or not self.raw_facebd:
+            await self._wait_for_command_gap()
         self._state_update_event.clear()
         self._state_fragment_event.clear()
         self._observed_state = {}
+        if before_read is not None:
+            before_read()
         observed = False
 
         if self.wake_read_uuid:
@@ -798,7 +806,6 @@ class Client:
                 await client.read_gatt_char(self.wake_read_uuid)
 
         if self.spp_transport:
-            await self._wait_for_command_gap()
             await self._write_packet(
                 self.command_write_uuid,
                 protocol.SPP_READ_PARAMS_PACKET,
@@ -816,7 +823,6 @@ class Client:
                 _LOGGER.debug("Read Fluval state from %s: %s", read_uuid, to_hex(data))
                 observed = self._dispatch_update(bytes(data)) or observed
         elif self.init_write_uuid:
-            await self._wait_for_command_gap()
             await self._write_packet(self.init_write_uuid, protocol.old_read_params_packet())
             self.last_command_at = time.time()
 

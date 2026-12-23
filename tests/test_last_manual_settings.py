@@ -802,7 +802,11 @@ def test_the_mix_from_before_a_classic_effect_survives_a_restart(restart):
             assert not device.supports_classic_effects()
             (await manual_settings.async_manual_settings_storage(None, entry))(device)
             device.packets = []
-            device._async_send_packet = AsyncMock(side_effect=lambda packet: device.packets.append(packet) or True)
+            device._async_send_packet = AsyncMock(
+                side_effect=lambda packet, *, still_valid=None: (
+                    (still_valid is None or still_valid()) and not device.packets.append(packet)
+                )
+            )
             device.async_try_classic_power_on = AsyncMock(return_value=None)
             for handler in device.updates_component:
                 handler()
@@ -869,7 +873,9 @@ def test_a_classic_effect_waits_for_the_mix_it_would_replace(mode):
         # Manual can have been selected without an answer from the light.
         device.values["mode"] = mode
         device._classic_reported_mode = "automatic"
-        device._async_send_packet = AsyncMock(return_value=True)
+        device._async_send_packet = AsyncMock(
+            side_effect=lambda packet, *, still_valid=None: still_valid is None or still_valid()
+        )
         for _ in range(2):
             assert not await device.async_set_effect("Full moon")
             assert device.diagnostics["status"] == "manual_channels_unavailable"

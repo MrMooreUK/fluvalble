@@ -430,10 +430,10 @@ def decode_old_effect_schedule(body: bytes, *, channel_count: int) -> list[dict[
         return None
     if body[0] == 1:
         base_length = channel_count * 2 + 9
-        without_slot, with_slot = (0, 3), (6, 9)
+        without_slot, with_slot = [0, 3], [6, 9]
     elif body[0] == 2 and len(body) >= 2:
         base_length = 2 + body[1] * (channel_count + 2)
-        without_slot, with_slot = (0,), (6,)
+        without_slot, with_slot = [0], [6]
     else:
         return None
     remainder = len(body) - base_length

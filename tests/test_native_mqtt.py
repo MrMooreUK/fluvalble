@@ -414,6 +414,34 @@ async def test_broker_disconnect_clears_online_and_blocks_publish(broker):
 
 
 @pytest.mark.asyncio
+async def test_a_reply_before_the_broker_went_away_does_not_mark_the_light_online(broker):
+    c = client()
+    await c.start()
+
+    async def publish(*_, **__):
+        c._message(SimpleNamespace(payload=report(STATE), retain=False))
+        broker.is_connected.return_value = False
+        c._broker_status(False)
+
+    broker.async_publish.side_effect = publish
+    assert not await c.request_state()
+    assert not c._online
+    c.status_callback.assert_called_with(False)
+    await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_report_from_before_the_read_is_not_counted(broker):
+    c = client()
+    await c.start()
+    events = []
+    broker.async_publish.side_effect = lambda *_, **__: events.append("read")
+    assert not await c.request_state(before_read=lambda: events.append("before"), timeout=0.01)
+    assert events == ["before", "read"]
+    await c.stop()
+
+
+@pytest.mark.asyncio
 async def test_unload_wakes_pending_read(broker):
     c = client()
     await c.start()

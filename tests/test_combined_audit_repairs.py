@@ -180,6 +180,45 @@ async def test_missing_superseded_classic_reply_retires_link_before_fresh_read()
     disconnect.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport,product", [("classic", 328), ("spp", 545)])
+async def test_a_report_from_before_the_read_does_not_answer_it(transport, product):
+    device, client, _ = _classic_power_fixture(product)
+    if transport == "spp":
+        device._uses_spp_protocol = lambda: True
+        client.raw_facebd = client.spp_transport = True
+        client.command_write_uuid = "0000fff2-0000-1000-8000-00805f9b34fb"
+    client.request_state = type(client).request_state.__get__(client)
+    client.ensure_connected = AsyncMock(return_value=True)
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    count = len(device.numbers())
+    if transport == "classic":
+        auto = bytes((6, 0, 6, 30)) + bytes(count) + bytes((20, 0, 20, 30)) + bytes(count + 3 + 6)
+        automatic = protocol.old_packet(bytes((0x68, 5, 1)) + auto)
+    else:
+        fields = {
+            1: 1,
+            8: bytes((6, 0, 30)),
+            9: bytes((20, 30, 30)),
+            10: b"\xff\xff",
+            11: bytes(count),
+            12: bytes(count),
+        }
+        automatic = b"\xd2" + protocol.cbor_map(fields)
+
+    async def read_schedule():
+        return await device.async_refresh_state(schedule="native_auto_schedule", modes=("automatic",))
+
+    client._wait_for_command_gap = AsyncMock(side_effect=lambda: client._dispatch_update(automatic))
+    with patch("custom_components.fluvalble.core.client.STATE_NOTIFY_TIMEOUT", 0.01):
+        assert not await read_schedule()
+        assert not await device._async_prepare_command(refresh_state=True)
+    client._wait_for_command_gap = AsyncMock()
+    client._write_packet.side_effect = lambda *_: client._dispatch_update(automatic)
+    assert await read_schedule()
+    assert await device._async_prepare_command(refresh_state=True)
+
+
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
     from custom_components.fluvalble.core.client import MAX_CLASSIC_RECEIVE_BUFFER
     from custom_components.fluvalble.core.encryption import encrypt
@@ -545,7 +584,7 @@ def test_effect_confirmation_uses_each_commands_own_revision(transport, product)
         if transport == "classic":
             d.conn_info["service_uuids"] = ["00001000-0000-1000-8000-00805f9b34fb"]
 
-        async def send(packet):
+        async def send(packet, **_):
             if packet == mode_packet(transport):
                 if transport == "classic":
                     d.decode_update_packet(_old_manual_status([0] * 4, flags=0))

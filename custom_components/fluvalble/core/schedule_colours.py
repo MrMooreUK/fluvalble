@@ -1,6 +1,7 @@
 """Edit and encode the schedules a light stores."""
 
 from copy import deepcopy
+import re
 from typing import Any
 
 from . import protocol
@@ -330,7 +331,7 @@ def _check_auto_times(times: dict[str, Any], stored: dict[str, Any]) -> None:
 
 
 def _text_clock(value: Any) -> dict[str, int]:
-    if not isinstance(value, str) or len(value) != 5 or value[2] != ":" or not (value[:2] + value[3:]).isdigit():
+    if not isinstance(value, str) or not re.fullmatch("[0-9]{2}:[0-9]{2}", value):
         raise ValueError('Times must look like "08:00", in quotes')
     clock = {"hour": int(value[:2]), "minute": int(value[3:])}
     _clock_minute(clock)

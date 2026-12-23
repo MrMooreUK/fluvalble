@@ -153,6 +153,7 @@ class MqttClient:
         else:
             self._online = False
             self._observed_state.clear()
+            self._usable_state = False
             if self.status_callback:
                 self.status_callback(False)
             self._state_update_event.set()
@@ -229,13 +230,15 @@ class MqttClient:
                     return True
             return False
 
-    async def request_state(self, expected_state=None, *, state_validator=None, timeout=None) -> bool:
+    async def request_state(self, expected_state=None, *, state_validator=None, before_read=None, timeout=None) -> bool:
         """Require fresh state, accumulating split maps within this read only."""
         await self._preempt_poll()
         async with self._read_lock:
             self._observed_state = {}
             self._usable_state = False
             self._state_update_event.clear()
+            if before_read is not None:
+                before_read()
             try:
                 await self._publish("property_get")
                 async with asyncio.timeout(STATE_TIMEOUT if timeout is None else timeout):

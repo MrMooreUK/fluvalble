@@ -287,7 +287,7 @@ async def _async_test_product_effect_catalogue(product_id):
         expected = protocol.wifi_effect_packet(effect_id)
     else:
         expected = protocol.old_weather_effect_packet(effect_id)
-    device._async_send_packet.assert_awaited_once_with(expected)
+    assert [call.args for call in device._async_send_packet.await_args_list] == [(expected,)]
 
 
 def test_diagnostics_report_resolved_apk_product_capabilities():
@@ -736,7 +736,9 @@ async def _async_test_native_weather_effect_uses_apk_packet():
         }
     )
     device._async_prepare_command = AsyncMock(return_value=True)
-    device._async_send_packet = AsyncMock(return_value=True)
+    device._async_send_packet = AsyncMock(
+        side_effect=lambda packet, *, still_valid=None: still_valid is None or still_valid()
+    )
     device.async_refresh_state = AsyncMock(return_value=True)
 
     assert await device.async_set_effect("Lightning")
@@ -775,7 +777,7 @@ async def _async_test_complete_device_commands_cannot_interleave_packets():
     release_first_packet = asyncio.Event()
     packets = []
 
-    async def send_packet(packet):
+    async def send_packet(packet, **_):
         packets.append(packet)
         if len(packets) == 1:
             first_packet_started.set()
@@ -973,7 +975,7 @@ async def _async_test_four_effect_facebd_product_uses_apk_mesh_effect_id():
     device._async_send_packet = AsyncMock(return_value=True)
 
     assert await device.async_set_effect("Lightning")
-    device._async_send_packet.assert_awaited_once_with(protocol.wifi_effect_packet(1))
+    assert [call.args for call in device._async_send_packet.await_args_list] == [(protocol.wifi_effect_packet(1),)]
 
 
 def test_four_effect_facebd_status_uses_apk_mesh_effect_name():

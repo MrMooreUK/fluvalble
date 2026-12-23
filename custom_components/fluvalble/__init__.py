@@ -821,7 +821,7 @@ def _register_services(hass: HomeAssistant) -> None:
             raise _command_error(str(err)) from err
 
     async def async_set_native_auto_schedule(call: ServiceCall) -> None:
-        schedule = {"sleep": None, **call.data["schedule"]}
+        schedule: dict[str, Any] = {"sleep": None, **call.data["schedule"]}
         for name in ("day", "night"):
             levels = schedule.pop(name)
             schedule[f"{name}_levels"] = [levels.get(channel) for channel in NATIVE_SCHEDULE_CHANNELS[: len(levels)]]
@@ -1064,11 +1064,11 @@ async def _async_schedule_payload(
     from .schedule_library import schedule_library
 
     device = _runtime_device(hass.data.get(DOMAIN, {}).get(entry_id))
-    refresh_ok = None
-    if refresh:
+    refresh_ok = False if refresh else None
+    if refresh and device is not None:
         try:
             async with asyncio.timeout(30):
-                refresh_ok = bool(device is not None and await device.async_refresh_state(schedule="active"))
+                refresh_ok = bool(await device.async_refresh_state(schedule="active"))
                 # Timed effects can arrive after the active schedule.
                 if refresh_ok and schedule == "effects" and device.effect_window_limit():
                     key, modes, _ = _SCHEDULES[schedule]

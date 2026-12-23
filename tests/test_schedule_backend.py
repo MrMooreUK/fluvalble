@@ -579,7 +579,7 @@ class _PreviewLamp:
     async def ensure_connected(self, **_):
         return True
 
-    async def request_state(self, *, state_validator=None):
+    async def request_state(self, *, state_validator=None, before_read=None):
         self.device._control_readback_revision["mode"] += 1
         self.device._record_native_schedule_readback(
             protocol_name="classic",
@@ -594,8 +594,10 @@ class _PreviewLamp:
         )
         return True
 
-    async def send_now(self, data, *, expected_state=None, verify=True, pace=True):
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True, still_valid=None):
         assert not verify and not pace
+        if still_valid is not None and not still_valid():
+            return False
         self.sent.append(bytes(data))
         return True
 
@@ -824,7 +826,7 @@ class _StoringLamp(_PreviewLamp):
             setattr(self, {0x07: "auto", 0x10: "pro", 0x11: "effect"}[data[1]], bytes(data[2:-1]))
         return True
 
-    async def request_state(self, *, state_validator=None):
+    async def request_state(self, *, state_validator=None, before_read=None):
         if self.classic:
             manual = bytes((1, 0)) + bytes(6 * self.count)
             body = {0: manual, 1: self.auto + self.effect, 2: self.pro + self.effect}[self.mode]
@@ -1022,6 +1024,7 @@ def test_effect_schedule_action_sets_switches_off_and_deletes(transport, firmwar
         ("facebd", [{**_THUNDER, "effect": "Rain"}], "no effect named Rain"),
         ("facebd", [{**_THUNDER, "effect": "off"}], "no effect named off"),
         ("facebd", [{**_THUNDER, "start": "24:00"}], "time"),
+        ("facebd", [{**_THUNDER, "start": "\u0662\u0660:00"}], "Times must look like"),
         ("spp", [{**_THUNDER, "effect": "Thunderstorm"}], "no effect named Thunderstorm"),
         ("classic5", [_THUNDER], "no timed effects"),
     ],
@@ -1554,6 +1557,33 @@ def test_classic_preview_does_not_play_a_schedule_of_the_mode_before():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_a_preview_does_not_play_on_a_light_that_just_changed_mode(transport):
+    async def run():
+        device = _preview_device(transport)
+        lamp, send = device.client, device.client.send_now
+
+        classic = transport.startswith("classic")
+
+        async def switched(data, **options):
+            if len(lamp.sent) == (2 if classic else 0):
+                device.values["mode"] = "manual"
+            return await send(data, **options)
+
+        lamp.send_now = switched
+        if classic:
+            await device.async_start_preview()
+            await device._preview_task
+            assert [frame[1] for frame in lamp.sent] == [0x0B, 0x0B, 0x0C]
+            assert not device.preview_running
+        else:
+            with pytest.raises(ValueError):
+                await device.async_start_preview()
+            assert not lamp.sent and not device.preview_running
+
+    asyncio.run(run())
+
+
 def test_preview_of_another_modes_schedule_is_refused():
     async def run():
         device = _storing_device("facebd", mode=1)
@@ -1659,7 +1689,7 @@ def test_a_change_of_only_the_day_colours_counts(transport, when):
                 change()
             return await send(data, **options)
 
-        async def overtaken(*, state_validator=None):
+        async def overtaken(*, state_validator=None, before_read=None):
             await read()
             if lamp.sent:
                 change()
@@ -1875,8 +1905,9 @@ def test_reload_of_the_effects_tab_waits_for_the_effects(transport, seen):
         key = protocol.SPP_EFFECT_SCHEDULE_KEY if transport == "spp" else protocol.WIFI_SCHEDULED_EFFECT_KEY
         lamp.state[key] = bytes((0x8A, 20, 0, 20, 30, 3))
 
-        async def piecemeal(*, state_validator):
+        async def piecemeal(*, state_validator, before_read):
             """Everything but the effects arrives first."""
+            before_read()
             effects = lamp.state.pop(key)
             first = await request(state_validator=state_validator)
             lamp.state[key] = effects
