@@ -2159,3 +2159,47 @@ def test_card_edits_are_held_to_the_limits_of_the_changed_time(stored, change, m
                 save()
         else:
             assert save() == new
+
+
+@pytest.mark.parametrize(
+    "transport,ignored,sends", [("classic5", 1, 2), ("classic5", 2, 2), ("classic5", 0, 1), ("facebd", 1, 1)]
+)
+def test_a_schedule_a_first_generation_light_took_no_notice_of_is_sent_once_more(transport, ignored, sends):
+    """A real 307 light dropped about one packet in eight without a word."""
+
+    async def run():
+        device = _storing_device(transport)
+        lamp, send = device.client, device.client.send_now
+
+        async def lossy(data, **options):
+            lamp.deaf = len(lamp.sent) < ignored
+            return await send(data, **options)
+
+        lamp.send_now = lossy
+        if sends > ignored:
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+            assert _native_schedule_readback(device)["auto"]["sunrise"] == "07:00"
+        else:
+            with pytest.raises(HomeAssistantError, match="did not confirm"):
+                await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert len(lamp.sent) == sends and len(set(lamp.sent)) == 1
+
+    asyncio.run(run())
+
+
+def test_a_mode_a_first_generation_light_took_no_notice_of_is_sent_once_more():
+    async def run():
+        device = _storing_device("classic5")
+        lamp, send = device.client, device.client.send_now
+
+        async def lossy(data, **options):
+            ok = await send(data, **options)
+            if data[1] == 0x02 and len(lamp.sent) > 1:
+                lamp.mode = data[2]
+            return ok
+
+        lamp.send_now = lossy
+        assert await device.async_select_option("mode", "professional")
+        assert device.values["mode"] == "professional" and len(lamp.sent) == 2 and len(set(lamp.sent)) == 1
+
+    asyncio.run(run())

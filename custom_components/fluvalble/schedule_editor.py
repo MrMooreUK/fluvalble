@@ -142,11 +142,17 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
                 refusal = err
             return False
 
-        if packet and not await _write_schedule_packet(device, packet, transport, still_valid):
-            raise refusal or ValueError(device.command_error_message())
-        if packet and not await device.async_refresh_state(schedule=key):
-            raise ValueError("Write sent, but readback failed. Reload to confirm the result")
-        confirmed = normalize(device.values.get(key))
+        before = normalize(device.values.get(key))
+        # A real first-generation light (307) took no notice of about one packet in eight: when the
+        # light still reports exactly what it stored before, the same packet is sent once more.
+        for _attempt in range(2):
+            if packet and not await _write_schedule_packet(device, packet, transport, still_valid):
+                raise refusal or ValueError(device.command_error_message())
+            if packet and not await device.async_refresh_state(schedule=key):
+                raise ValueError("Write sent, but readback failed. Reload to confirm the result")
+            confirmed = normalize(device.values.get(key))
+            if not packet or transport != "classic" or confirmed == expected or confirmed != before:
+                break
         if confirmed != expected:
             raise ValueError("Fixture readback did not confirm the saved schedule. Reload before retrying")
         return confirmed
