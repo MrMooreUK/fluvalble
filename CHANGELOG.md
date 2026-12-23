@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Read timed effects from FFF0/SPP lights at every length the light sends.
 - First-generation lights: a schedule save or a mode selection the light took no
   notice of is sent once more. A Fresh & Plant (307) light dropped about one packet in eight.
+- Wait up to 2 s (was 0.75 s) for a light's answer to a read. On a slow Bluetooth link
+  a Fresh & Plant (307) light answered after 0.4 to 1.4 s, so most reads were lost.
 - Recognise AquaSky 3.0 (532) lights whose advertisement is shifted. Experimental:
   no such advertisement from a real light is on record.
 - First-generation lights keep your colour mix through an Off during an effect,

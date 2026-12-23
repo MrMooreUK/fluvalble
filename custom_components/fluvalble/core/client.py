@@ -25,7 +25,9 @@ WRITE_DELAY = 0.3
 # AffairManager queue configured with a 200 ms interval.
 COMMAND_GAP = 0.2
 POST_WRITE_STATE_DELAY = 0.8
-STATE_NOTIFY_TIMEOUT = 0.75
+# Measured on a 307 light under Home Assistant without fast connection parameters
+# (container without NET_ADMIN): answers took 0.4 to 1.4 s, and 0.75 s lost most reads.
+STATE_NOTIFY_TIMEOUT = 2.0
 INITIAL_STATE_TIMEOUT = 5.0
 # BleKxt configures a 5 ms delay between MTU-sized GATT write packages.
 CHUNK_WRITE_GAP = 0.005
