@@ -276,7 +276,7 @@ class FluvalScheduleColours extends HTMLElement {
     return this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry,refresh,schedule:'effects'},refresh?35000:10000),data=>{
       const mode=data.fixture.mode||'manual';// What is open belongs to the mode the light has left.
       if(mode!==this.mode){this.endPreview();this.closeDialogs();}
-      Object.assign(this,{fixture:data.fixture,library:data.library,raw:data.colour_editor,mode});
+      Object.assign(this,{fixture:data.fixture,library:data.library,raw:data.colour_editor,mode,mix:{}});
       if(refresh&&!data.refresh_ok)throw Error('Could not read the light. Check its connection and try Reload.');
     },'Reading…');
   }
@@ -297,12 +297,14 @@ class FluvalScheduleColours extends HTMLElement {
     const saved=await this.run(()=>this._hass.callWS({type:'fluvalble/save_schedule',entry_id:this.entry,schedule:kind,value,baseline}),({schedule})=>{
       this.raw[kind]=schedule;return 'Saved to the light.'+note;
     },'Saving…');
-    // Either way the card no longer shows what the light has. An unconfirmed write may have been stored, so the light is read again.
-    const unconfirmed=this.message.startsWith('Write sent');
-    if(!saved&&(unconfirmed||this.message.startsWith('Schedule changed'))){
-      this.closeDialogs();
-      if(await this.load(unconfirmed))this.tell(unconfirmed?'The light did not confirm the change. The card now shows what the light has stored; check it.':'The light had another schedule than the card showed, so nothing was written. The card now shows the light’s schedule; check it before you change it again.',true);
-      this.status.focus();
+    // In all three cases the card may no longer show what the light has. A write without an answer may have been stored, so the light is read again;
+    // after an answer Home Assistant already has what the light reported, and a dialog stays open to save again.
+    const [unread,unsure,changed]=['Write sent','Fixture readback','Schedule changed'].map(text=>this.message.startsWith(text));
+    if(!saved&&(unread||unsure||changed)){
+      if(!unsure)this.closeDialogs();
+      const read=await this.load(unread);
+      if(read||unread)this.tell(!read?'The light did not confirm the change and could not be read again. The change may be stored; press Reload.':unread?'The light did not confirm the change. The card now shows what the light has stored; check it.':unsure?'The light did not confirm the change. The card shows what the light has stored; you can save again.':'The light had another schedule than the card showed, so nothing was written. The card now shows the light’s schedule; check it before you change it again.',true);
+      if(!unsure)this.status.focus();
     }
     return saved;
   }
@@ -368,7 +370,7 @@ class FluvalScheduleColours extends HTMLElement {
     });
   }
   // The arc dial with its channel dots. levels is changed in place; onchange is called when the change is complete.
-  mixer(parent,{size,height=size,levels,channel=null,allowed=()=>true,onselect=()=>{},onchange=()=>{}}){
+  mixer(parent,{size,height=size,levels,channel=null,mix={},allowed=()=>true,onselect=()=>{},onchange=()=>{}}){
     const names=this.fixture.channels,middle=size/2,radius=middle-10,degree=radius*Math.PI/180;
     const at=(r,angle)=>[middle+r*Math.cos((angle+135)*Math.PI/180),middle+r*Math.sin((angle+135)*Math.PI/180)];
     const arc=(r,angle)=>angle>0?`M${at(r,0)}A${r} ${r} 0 ${angle>180?1:0} 1 ${at(r,angle)}`:'';
@@ -377,16 +379,20 @@ class FluvalScheduleColours extends HTMLElement {
     const ticks=`stroke-width="10" stroke-dasharray="${degree} ${3*degree}"`;
     const svg=drawing(ring,size,height,`<path class="track" ${ticks} d="${arc(radius,269)}"/><path class="fill" ${ticks}/><path class="track" stroke-width="25" d="${arc(radius-25,270)}"/><path class="fill" stroke-width="25"/><g><circle class="knob" r="15"/><circle class="core" r="10.8"/></g>`);
     const [,litTicks,,filled]=svg.querySelectorAll('path'),thumb=svg.querySelector('g');
-    const percent=this.button(box,'',()=>allowed()&&this.askPercent(value(),level=>{set(level);onchange();}),'percent','percent'),number=element(percent,'b'),target=element(percent,'span');
+    const percent=this.button(box,'',()=>allowed()&&this.askPercent(value(),level=>{set(level);done();}),'percent','percent'),number=element(percent,'b'),target=element(percent,'span');
     const dots=element(parent,'div','dots');dots.setAttribute('role','group');dots.setAttribute('aria-label','Channels');
     const buttons=names.map((name,i)=>{const el=colour(this.button(dots,'',()=>{channel=channel===i?null:i;onselect(channel);update();},'dot','channel-'+(i+1)),name);element(el,'i');return el;});
     const value=()=>channel===null?Math.max(...levels.map(level=>level??0)):levels[channel]??0;
     // With no channel selected the mix is kept: every channel moves in proportion to the brightest one.
+    // A low level rounds a mix away, so the mix from before is used for as long as the levels are still the ones this dial set.
+    let kept;
     const set=level=>{
-      const from=mine()?before:[...levels],top=Math.max(...from.map(item=>item??0));
-      if(channel!==null)levels[channel]=level;else if(!top)levels.fill(level);else from.forEach((item,i)=>{levels[i]=item===null?null:Math.round(item*level/top);});
+      const from=mine()?before:[...levels];kept=channel===null?same(from,mix.sent)?mix.from:from:null;
+      const top=kept&&Math.max(...kept.map(item=>item??0));
+      if(!kept)levels[channel]=level;else if(!top)levels.fill(level);else kept.forEach((item,i)=>{levels[i]=item===null?null:Math.round(item*level/top);});
       update();
     };
+    const done=()=>{if(kept)Object.assign(mix,{sent:[...levels],from:kept});onchange();};
     const update=()=>{
       const level=value(),known=channel===null?levels.some(item=>item!==null):levels[channel]!==null,name=channel===null?'All channels':names[channel];
       litTicks.setAttribute('d',arc(radius,Math.floor(level*.68)*4-3));filled.setAttribute('d',arc(radius-25,level*2.7));thumb.setAttribute('transform',`translate(${at(radius-24,level*2.7)})`);
@@ -400,13 +406,13 @@ class FluvalScheduleColours extends HTMLElement {
     const finish=keep=>{
       if(!mine())return;
       clearTimeout(this.keyTimer);this.adjusting=null;box.classList.remove('held');
-      if(keep&&!same(before,levels))return onchange();
+      if(keep&&!same(before,levels))return done();
       before.forEach((level,i)=>{levels[i]=level;});update();this.render();
     };
     const pointer=event=>{
       const area=ring.getBoundingClientRect(),scale=size/area.width,x=(event.clientX-area.left)*scale,y=(event.clientY-area.top)*scale;
       const angle=(Math.atan2(y-middle,x-middle)*180/Math.PI-135+720)%360,[tx,ty]=at(radius-24,value()*2.7);
-      return {distance:Math.hypot(x-middle,y-middle),gap:angle>270,level:angle>315?0:Math.min(100,Math.round(angle/2.7)),near:Math.hypot(x-tx,y-ty)<=20};
+      return {distance:Math.hypot(x-middle,y-middle),gap:angle>270,turn:angle>315?angle-360:angle,level:angle>315?0:Math.min(100,Math.round(angle/2.7)),near:Math.hypot(x-tx,y-ty)<=20};
     };
     ring.onpointerdown=event=>{
       const {distance,gap,level,near}=pointer(event);
@@ -416,7 +422,7 @@ class FluvalScheduleColours extends HTMLElement {
       // Touching the thumb alone changes nothing.
       let last=value();if(!near)set(last=level);
       // A jump of more than half the circle went the short way, through the gap: that is not a turn of the dial.
-      ring.onpointermove=move=>{const {level:next}=pointer(move);if(mine()&&next!==last&&Math.abs(next-last)<67)set(last=next);};
+      ring.onpointermove=move=>{const {level:next,turn}=pointer(move);if(mine()&&next!==last&&Math.abs(turn-last*2.7)<180)set(last=next);};
     };
     ring.onpointerup=()=>{ring.onpointermove=null;finish(true);};ring.onpointercancel=()=>{ring.onpointermove=null;finish(false);};
     ring.onkeydown=event=>{
@@ -645,7 +651,8 @@ class FluvalScheduleColours extends HTMLElement {
     if(this.previewTimer)return this.run(()=>this._hass.callService('fluvalble','stop_preview',{entry_id:this.entry},undefined,false),()=>{this.endPreview();return 'Preview stopped.';});
     return this.run(()=>this._hass.callService('fluvalble','preview_native_schedule',{entry_id:this.entry,mode:this.mode},undefined,false),()=>{
       const started=performance.now();this.previewMinute=0;
-      this.previewTimer=setInterval(()=>{
+      // The answer can come after the card left the page.
+      if(this.isConnected)this.previewTimer=setInterval(()=>{
         this.previewMinute=Math.floor((performance.now()-started)*.0333);
         if(this.previewMinute>=1440){this.endPreview();this.tell('Preview finished.');return;}
         const line=this.body.querySelector('.now');if(line)line.style.left=this.previewMinute/1440*100+'%';
@@ -694,7 +701,7 @@ class FluvalScheduleColours extends HTMLElement {
   empty(text){element(this.body,'p','empty',text);}
   renderManual(){
     const {light,presets}=this.entities,state=this.state(light),levels=[...this.levels()];
-    const dial=this.mixer(this.body,{size:295,height:284,levels,channel:this.channel,allowed:()=>this.isOn(),onselect:channel=>{this.channel=channel;},onchange:()=>this.setLevels(levels)});
+    const dial=this.mixer(this.body,{size:295,height:284,levels,channel:this.channel,allowed:()=>this.isOn(),mix:this.mix,onselect:channel=>{this.channel=channel;},onchange:()=>this.setLevels(levels)});
     const on=state?.state==='on',power=this.iconButton(dial,'power','Light',()=>this.run(()=>this.call('light',on?'turn_off':'turn_on',{entity_id:light})),'power',30);
     power.setAttribute('aria-pressed',String(on));power.title=on?'Turn the light off':'Turn the light on';power.disabled=!state||state.state==='unavailable';
     if(presets.some(Boolean)){
@@ -787,14 +794,17 @@ window.customCards=window.customCards||[];
 if(!window.customCards.some(x=>x.type==='fluval-schedule-colours'))window.customCards.push({type:'fluval-schedule-colours',name:'Fluval light',description:'Control a Fluval light and edit the schedules it stores, laid out like the FluvalConnect app.',preview:false});
 // The popup of a Fluval light shows this card instead of the standard light popup.
 // shortcut: 'hass-more-info' is not a documented frontend API; if Home Assistant changes it, the standard popup opens as before.
-if(!window.fluvalLightPopup){window.fluvalLightPopup=true;window.addEventListener('hass-more-info',async event=>{
-  const id=event.detail?.entityId,home=()=>document.querySelector('home-assistant'),hass=home()?.hass,entity=hass?.entities?.[id];
+if(!window.fluvalLightPopup){window.fluvalLightPopup=true;let asking;window.addEventListener('hass-more-info',async event=>{
+  const detail=event.detail||{},id=detail.entityId,view=detail.view||detail.tab,home=()=>document.querySelector('home-assistant'),hass=home()?.hass,entity=hass?.entities?.[id];
   const entries=hass?.devices?.[entity?.device_id]?.config_entries||[];
-  if(event.detail?.fluvalStandard||entity?.platform!=='fluvalble'||!id.startsWith('light.')||!entries.length)return;
+  // A request for another view of the standard popup, its history or settings for example, is left alone.
+  if(detail.fluvalStandard||(view&&view!=='info')||entity?.platform!=='fluvalble'||!id.startsWith('light.')||!entries.length)return;
   event.stopImmediatePropagation();
-  const standard=()=>home().dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId:id,fluvalStandard:true},bubbles:true,composed:true}));
-  // The device can belong to a second integration as well, one that tracks Bluetooth devices for example.
-  const entry=entries.length>1?(await hass.callWS({type:'fluvalble/colour_editor_devices'}).catch(()=>[])).map(light=>light.id).find(found=>entries.includes(found)):entries[0];
+  const standard=()=>home().dispatchEvent(new CustomEvent('hass-more-info',{detail:{...detail,fluvalStandard:true},bubbles:true,composed:true}));
+  // The device can belong to a second integration as well, one that tracks Bluetooth devices for example. A second tap while that is looked up opens nothing more.
+  if(asking)return;
+  let entry=entries[0];
+  if(entries.length>1)try{asking=true;entry=(await FluvalScheduleColours.prototype.request.call({_hass:hass},{type:'fluvalble/colour_editor_devices'},10000)).map(light=>light.id).find(found=>entries.includes(found));}catch{entry=undefined;}finally{asking=false;}
   if(!entry)return standard();
   const dialog=document.createElement('dialog'),card=document.createElement('fluval-schedule-colours'),bar=document.createElement('div');
   dialog.setAttribute('aria-label','Fluval light');dialog.style.cssText='padding:0;border:0;border-radius:12px;background:#080c1f;width:min(460px,100vw);max-width:100vw;max-height:100dvh;overflow:auto';
@@ -803,8 +813,8 @@ if(!window.fluvalLightPopup){window.fluvalLightPopup=true;window.addEventListene
   button('Standard view',()=>{dialog.close();standard();});
   button('Close',()=>dialog.close());
   card.setConfig({type:'custom:fluval-schedule-colours',entry_id:entry});card.hass=hass;
-  // shortcut: nothing tells a popup outside a dashboard that the states changed, so it looks twice a second while open.
-  const timer=setInterval(()=>{const now=home()?.hass;if(now&&now!==card._hass)card.hass=now;},500);
+  // shortcut: nothing tells a popup outside a dashboard that the states changed, so it looks ten times a second while open.
+  const timer=setInterval(()=>{const now=home()?.hass;if(now&&now!==card._hass)card.hass=now;},100);
   dialog.addEventListener('close',()=>{clearInterval(timer);dialog.remove();});
   dialog.addEventListener('click',click=>{if(click.target===dialog)dialog.close();});
   dialog.append(card,bar);document.body.append(dialog);dialog.showModal();

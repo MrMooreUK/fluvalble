@@ -130,6 +130,7 @@ async def main():
             await page.evaluate("""() => {
                 const ids=[1,2,3,4,5].map(i=>'number.c'+i);
                 window.card=document.querySelector('fluval-schedule-colours');window.calls=[];
+                window.refusal='Write sent, but readback failed. Reload to confirm the result';window.readable=true;
                 window.auto={sunrise:{hour:6,minute:0,ramp:60},sunset:{hour:18,minute:0,ramp:60},sleep:null,
                     day_levels:[50,50,50,50,50],night_levels:[5,5,5,5,5]};
                 window.light=(levels,mode='manual',admin=true,stored=auto)=>{
@@ -144,9 +145,8 @@ async def main():
                         callService:async(domain,service,data)=>{calls.push({service,...data});},
                         callWS:async message=>{
                             calls.push(message);
-                            if(message.type==='fluvalble/save_schedule')
-                                throw Error('Write sent, but readback failed. Reload to confirm the result');
-                            return {refresh_ok:true,fixture,library,colour_editor:{auto:stored,professional:null}};
+                            if(message.type==='fluvalble/save_schedule')throw Error(refusal);
+                            return {refresh_ok:readable,fixture,library,colour_editor:{auto:stored,professional:null}};
                         }};
                 };
                 window.sent=()=>calls.filter(call=>call.service==='set_channels')
@@ -168,6 +168,13 @@ async def main():
             await show(ring, [0, 0, 0, 100, 4])
             await ring.press("ArrowDown")
             assert await sent() == [[0, 0, 0, 99, 4]]
+            # Turned all the way down and up again, the mix is the one from before.
+            await show(ring, [100, 50, 30, 5, 4])
+            await ring.press("Home")
+            assert await sent() == [[0] * 5]
+            await show(ring, [0] * 5)
+            await ring.press("End")
+            assert await sent() == [[100, 50, 30, 5, 4]]
             # A fast drag is followed.
             await show(ring, [10] * 5)
             box = await ring.bounding_box()
@@ -182,6 +189,13 @@ async def main():
                 await page.mouse.move(*at(level))
             await page.mouse.up()
             assert await sent() == [[75] * 5]
+            # A jump through the gap at the bottom is not a turn of the dial.
+            await show(ring, [40] * 5)
+            await page.mouse.move(*at(40))
+            await page.mouse.down()
+            await page.mouse.move(*at(300 / 2.7))
+            await page.mouse.up()
+            assert await page.evaluate("[sent().length,card.adjusting]") == [0, None]
             # A mode changed elsewhere takes the dial away: the change under way is not sent, by drag or by key.
             await show(ring, [10] * 5)
             await page.mouse.move(*at(10))
@@ -219,6 +233,31 @@ async def main():
                 "shown": {"hour": 22, "minute": 0},
                 "message": "The light did not confirm the change. The card now shows what the light has stored; check it.",
             }, unconfirmed
+            # ...and says so when the light cannot be read either.
+            unread = await page.evaluate("""async () => {
+                readable=false;await card.save('auto',{...auto,sleep:{hour:23,minute:0}});readable=true;
+                return card.message;
+            }""")
+            assert unread.startswith("The light did not confirm the change and could not be read again."), unread
+            # After a readback that shows something else the dialog stays, and the card shows what Home Assistant has.
+            await show(chart, [10] * 5, "automatic")
+            await page.get_by_role("button", name="Day light", exact=False).click()
+            unsure = await page.evaluate("""async () => {
+                const changed={...auto,sleep:{hour:21,minute:0}};
+                refusal='Fixture readback did not confirm the saved schedule. Reload before retrying';
+                light([10,10,10,10,10],'automatic',true,changed);
+                const saved=await card.save('auto',{...auto,sleep:{hour:20,minute:0}},'',auto);
+                return {saved,read:calls.at(-1).refresh,shown:card.raw.auto.sleep,dialogs:card.dialogs.length,
+                    message:card.message};
+            }""")
+            assert unsure == {
+                "saved": False,
+                "read": False,
+                "shown": {"hour": 21, "minute": 0},
+                "dialogs": 1,
+                "message": "The light did not confirm the change. The card shows what the light has stored; you can save again.",
+            }, unsure
+            await page.keyboard.press("Escape")
             # A card that leaves the page stops its preview clock, and offers Preview again when it is put back.
             assert await page.evaluate("""() => {
                 card.previewTimer=setInterval(()=>{},1e6);card.render();
@@ -227,17 +266,36 @@ async def main():
                 return [stop,card.previewTimer,Boolean(card.shadowRoot.querySelector('.bar .active'))];
             }""") == [True, None, False]
             # The popup of the light entity is this card, also when a second integration shares the device.
-            await page.evaluate("""() => {
-                const home=document.body.appendChild(document.createElement('home-assistant'));
-                home.hass={...card._hass,entities:{'light.l':{platform:'fluvalble',device_id:'device'}},
+            # Other lights, other entities and other views of the standard popup pass untouched.
+            passed = await page.evaluate("""() => {
+                const home=document.body.appendChild(document.createElement('home-assistant'));window.passed=[];
+                const mine={platform:'fluvalble',device_id:'device'};
+                home.hass={...card._hass,entities:{'light.l':mine,'select.m':mine,'light.x':{platform:'hue',device_id:'device'}},
                     devices:{device:{config_entries:['other','fixture']}},
                     callWS:async message=>message.type==='fluvalble/colour_editor_devices'
                         ?[{id:'fixture',name:'Fish tank'}]:card._hass.callWS(message)};
-                home.dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId:'light.l'},bubbles:true,composed:true}));
+                window.addEventListener('hass-more-info',event=>passed.push(event.detail));
+                window.tap=detail=>home.dispatchEvent(new CustomEvent('hass-more-info',{detail,bubbles:true,composed:true}));
+                const others=[{entityId:'light.x'},{entityId:'select.m'},{entityId:'light.l',view:'settings'},{entityId:null}];
+                others.forEach(tap);
+                const untouched=JSON.stringify(passed)===JSON.stringify(others)&&!document.querySelector('dialog');
+                // Two taps before the light is found open one popup.
+                tap({entityId:'light.l',view:'info'});tap({entityId:'light.l',view:'info'});
+                return [untouched,passed.length];
             }""")
+            assert passed == [True, 4], passed
             popup = page.locator("dialog > fluval-schedule-colours")
             await popup.wait_for()
+            await page.wait_for_timeout(100)
+            assert await popup.count() == 1
             assert await popup.evaluate("card=>card.entry") == "fixture"
+            await page.get_by_role("button", name="Standard view").click()
+            await page.wait_for_function("!document.querySelector('dialog')")
+            assert await page.evaluate("passed.at(-1)") == {
+                "entityId": "light.l",
+                "view": "info",
+                "fluvalStandard": True,
+            }
             assert errors == []
             await page.close()
         await browser.close()
