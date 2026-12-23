@@ -275,7 +275,9 @@ async def test_a_report_begun_before_the_query_does_not_answer_it(transport, pro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["start the effect", "clear the effect", "set the mode", "set the levels"])
+@pytest.mark.parametrize(
+    "command", ["start the effect", "clear the effect", "set the mode", "set the levels", "set one level"]
+)
 async def test_a_report_from_while_a_packet_waited_does_not_say_what_the_packet_did(command):
     from tests.test_entities import _classic_manual_state
 
@@ -291,7 +293,9 @@ async def test_a_report_from_while_a_packet_waited_does_not_say_what_the_packet_
 
     def old_report_once():
         client._wait_for_command_gap.side_effect = None
-        assert client._dispatch_update(_classic_manual_state(9 if running else 0, levels))
+        # A first-generation light is always sent every level, so none of an older report's levels stand.
+        old = [21, 41, 61, 81] if command == "set one level" else levels
+        assert client._dispatch_update(_classic_manual_state(9 if running else 0, old))
 
     client._wait_for_command_gap.side_effect = old_report_once
     if command == "start the effect":
@@ -306,9 +310,13 @@ async def test_a_report_from_while_a_packet_waited_does_not_say_what_the_packet_
     elif command == "set the mode":
         assert await device.async_select_option("mode", "automatic")
         assert device.values["mode"] == "automatic"
-    else:
+    elif command == "set the levels":
         assert await device.async_set_channels(dict.fromkeys(device.numbers(), 50))
         assert device._channel_values() == [50, 50, 50, 50]
+    else:
+        assert await device.async_set_channels({"channel_1": 50})
+        assert sent[-1] == protocol.old_all_zone_packet([50, 40, 60, 80]).hex()
+        assert device._channel_values() == [50, 40, 60, 80]
 
 
 @pytest.mark.asyncio

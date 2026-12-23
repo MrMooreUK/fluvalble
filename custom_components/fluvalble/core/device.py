@@ -1962,8 +1962,10 @@ class Device:
 
         if channels_written:
             # A report from before the packet left put the levels from before it back in the cache.
+            # Only current lights are sent one channel alone.
+            one = channel_index if self._uses_wifi_protocol() or self._uses_spp_protocol() else None
             for index, channel in enumerate(self.numbers()):
-                if channel_index in (None, index) and self._control_readback_revision[channel] == written[channel]:
+                if one in (None, index) and self._control_readback_revision[channel] == written[channel]:
                     self.values[channel] = channel_values[index]
         if not ok:
             # A power/mode command may already have succeeded. Never roll
