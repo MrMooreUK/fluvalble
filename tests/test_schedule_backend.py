@@ -2203,3 +2203,46 @@ def test_a_mode_a_first_generation_light_took_no_notice_of_is_sent_once_more():
         assert device.values["mode"] == "professional" and len(lamp.sent) == 2 and len(set(lamp.sent)) == 1
 
     asyncio.run(run())
+
+
+def test_a_mode_sent_once_more_is_shown_when_the_read_after_it_is_not_answered():
+    async def run():
+        device = _storing_device("classic5")
+        lamp, send, read = device.client, device.client.send_now, device.client.request_state
+
+        async def lossy(data, **options):
+            ok = await send(data, **options)
+            if data[1] == 0x02 and len(lamp.sent) > 1:
+                lamp.mode = data[2]
+                lamp.request_state = AsyncMock(return_value=False)
+            return ok
+
+        lamp.send_now = lossy
+        assert await device.async_select_option("mode", "professional")
+        assert device.values["mode"] == "professional" and len(lamp.sent) == 2
+        lamp.request_state = read
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["another schedule stored", "link lost"])
+def test_a_schedule_is_not_sent_once_more_when_the_light_did_not_simply_ignore_it(case):
+    async def run():
+        device = _storing_device("classic5")
+        lamp, send = device.client, device.client.send_now
+
+        async def odd(data, **options):
+            lamp.deaf = True
+            ok = await send(data, **options)
+            if case == "link lost":
+                device.connection_losses += 1
+            else:
+                lamp.auto = bytes((5,)) + lamp.auto[1:]
+            return ok
+
+        lamp.send_now = odd
+        with pytest.raises(HomeAssistantError):
+            await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+        assert len(lamp.sent) == 1
+
+    asyncio.run(run())

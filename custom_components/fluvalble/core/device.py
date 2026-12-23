@@ -2453,7 +2453,12 @@ class Device:
                 if self.values.get(attr) != option:
                     # A real first-generation light (307) took no notice of about one packet in
                     # eight and reported its old mode: send the packet once more.
+                    sent = self._mark_send()
                     if await self._async_send_packet(protocol.old_mode_packet(MODE_TO_CODE[option])):
+                        if self._control_readback_revision[attr] == sent[attr]:
+                            self.values[attr] = option
+                        self._reported_schedule_points.clear()
+                        self.values["native_effect_schedule"] = None
                         await self._async_read_schedule_projection("classic")
             else:
                 for handler in self.updates_component:
