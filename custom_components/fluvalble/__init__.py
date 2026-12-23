@@ -1060,6 +1060,30 @@ def _native_schedule_readback(device: Device | None) -> dict[str, Any]:
     }
 
 
+def _control_entities(hass: HomeAssistant, device: Device | None) -> dict[str, Any]:
+    """Return the ids the card needs for manual control; None for what is not registered."""
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+
+    def find(platform: Platform, attr: str) -> str | None:
+        if device is None:
+            return None
+        # The unique id FluvalEntity builds.
+        unique_id = f"{device.mac.upper().replace(':', '')}_{attr}"
+        return registry.async_get_entity_id(platform.value, DOMAIN, unique_id)
+
+    light = find(Platform.LIGHT, "light")
+    entry = registry.async_get(light) if light else None
+    return {
+        "device_id": entry.device_id if entry else None,
+        "light": light,
+        "mode": find(Platform.SELECT, "mode"),
+        "channels": [find(Platform.NUMBER, channel) for channel in device.numbers()] if device else [],
+        "presets": [find(Platform.SCENE, f"manual_preset_{slot}") for slot in range(1, 5)],
+    }
+
+
 async def _async_schedule_payload(
     hass: HomeAssistant, entry_id: str, *, refresh: bool = False, schedule: str | None = None
 ) -> dict[str, Any]:
@@ -1082,7 +1106,7 @@ async def _async_schedule_payload(
             refresh_ok = False
     return {
         "entry_id": entry_id,
-        "fixture": _native_schedule_readback(device),
+        "fixture": {**_native_schedule_readback(device), "entities": _control_entities(hass, device)},
         "colour_editor": {
             "auto": editor_schedule(device.values.get("native_auto_schedule")) if device else None,
             "professional": editor_schedule(device.values.get("native_pro_schedule")) if device else None,

@@ -92,7 +92,7 @@ Timed effects are also not written on a FACEBD light that does not report its
 firmware, or that holds more windows than its reported firmware stores.
 
 The card's presets are the app's factory schedules for the light's spectrum
-profile. Schedules kept with **Save as…** are in Home Assistant's storage file
+profile. Schedules kept with **Save as** are in Home Assistant's storage file
 `fluvalble.schedules`, per product ID and channel count.
 
 Preview is experimental and comes from the app's code only. FACEBD gets CBOR

@@ -178,6 +178,13 @@ def _stub_homeassistant():
     ha_dr.CONNECTION_BLUETOOTH = "bluetooth"
     ha_dr.format_mac = lambda mac: str(mac).strip().upper().replace("-", ":")
 
+    # ---- homeassistant.helpers.entity_registry ----
+    # Not set on homeassistant.helpers, so a test can replace it in sys.modules.
+    ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
+    ha_er.async_get = lambda _hass: types.SimpleNamespace(
+        async_get=lambda _entity_id: None, async_get_entity_id=lambda *_unique_id: None
+    )
+
     # ---- homeassistant.helpers.redact ----
     ha_redact = types.ModuleType("homeassistant.helpers.redact")
 
@@ -435,6 +442,7 @@ def _stub_homeassistant():
         "homeassistant.helpers": ha_helpers,
         "homeassistant.helpers.config_validation": ha_cv,
         "homeassistant.helpers.device_registry": ha_dr,
+        "homeassistant.helpers.entity_registry": ha_er,
         "homeassistant.helpers.service": ha_service,
         "homeassistant.helpers.redact": ha_redact,
         "homeassistant.helpers.entity": ha_entity,

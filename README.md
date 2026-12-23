@@ -236,25 +236,57 @@ controller at a time.
 
 ### Edit saved schedule times and colours
 
-Add the **Fluval schedule colours** card from the dashboard card picker. The
-integration registers it automatically; no resource URL or YAML is needed.
-Registration waits for Home Assistant's frontend shell so the card remains
-available when Home Assistant installs its scoped custom-element registry.
-Choose the fixture once in the card's visual configuration.
-Day and Night both start collapsed. Expand whichever section you want to edit;
-the card remembers your open/closed choices during redraws and tab changes.
-A new card instance or selecting a different fixture starts both closed again.
-Opening or closing a section does not communicate with the light.
+Add the **Fluval light** card from the dashboard card picker and choose the light
+in its visual configuration. The integration registers the card itself; no resource
+URL or YAML is needed. The card is laid out and coloured like the light screen of
+the FluvalConnect app, with its own drawings, and besides the schedules it also has
+manual control. A card added earlier as **Fluval schedule colours** becomes this
+card by itself.
 
-Select the fixture's saved
-Automatic or Professional mode using the device's mode control, then open the
-matching card tab and click **Reload** if the schedule is not already loaded.
+The three tabs are the light's modes. The card shows the mode the light is in, and
+**pressing a tab changes the mode of the light**.
+
+| Tab | What you can do |
+|---|---|
+| **Man** | Turn the dial to set the brightness of all channels, or press a coloured dot first to set one channel. Press the percentage to type a number. The round button switches the light on and off. **P1**-**P4** load a preset; hold one, or use **Save to P1–P4…**, to save the current light there. Lights with weather effects show them below; press the running one to stop it. |
+| **Auto** | See the day as a graph. Press **Day light** or **Night light** to set the levels, **Sunrise** or **Sunset** to set the times, and **Sleep** to switch the light off at night. |
+| **Pro** | See the graph and the time points. Press a time point to change it and hold it to delete it; the pencil lists all points with delete buttons and the plus adds one. |
+
+The row below the Auto and Pro graphs has:
+
+- **Export**: put one of the three built-in schedules for the light's family, or
+  one you kept, on the light.
+- **Save as**: keep the light's present schedule in Home Assistant under a name. It is
+  offered for every light of the same product. Delete it under **Export**.
+- **Preview**: run through the schedule stored on the light in about 43 seconds; see
+  [Preview](#preview-experimental).
+- **Dynamic**: weather effects at set times and weekdays, on lights that store them.
+
+**Save** in a dialog writes that one change to the light at once and checks that the
+light stored it; **Cancel** or Escape changes nothing. If the light refuses, the card
+keeps showing the old value and says why. If the schedule was changed elsewhere
+meanwhile, nothing is written and the card shows the new schedule.
+Sunrise and sunset must not overlap and can last at most four hours each, and two
+time points cannot share a time. Times follow the light's local clock.
+
+Saving a schedule requires a Home Assistant administrator; the Man tab, the tabs
+themselves and the preview do not. Opening the card uses what Home Assistant already
+knows and does not connect over Bluetooth. The round arrow at the top reads the light
+again. A first-generation light only reports the schedule of the mode it is in.
+
+The card is always dark, like the app. A theme can change its colours with variables
+such as `fluval-page` or `fluval-accent`; all names are at the top of
+`custom_components/fluvalble/www/schedule-colours.js`.
+
+Adding or deleting time points, switching the night shutoff on or off, factory
+schedules and timed effects follow the app's code and have not been tried on a real
+light.
 
 The device's channel sliders represent its reported Manual channel values,
 not measured live output from an Auto/Pro programme. These remain separate
 from the schedule's Day/Night levels and Professional points, as in the app.
 Editing a channel slider switches the fixture to Manual mode; simply viewing
-or expanding the schedule card does not.
+the card does not.
 
 After a successful HA Manual-channel change, the integration saves the complete
 bank only when fresh fixture readback confirms it. **Restore last Manual
@@ -279,40 +311,6 @@ configured timezone, including when the container uses a different timezone.
 The fixture selector uses the Home Assistant device name and area, with the
 product model as a fallback instead of a Bluetooth address. Rename devices in
 Home Assistant to distinguish similar fixtures.
-Opening the card uses cached schedule data only; it does not scan or connect
-over Bluetooth. **Reload** explicitly requests a fresh read from the selected
-fixture and reports an error if the read cannot complete.
-The Automatic/Professional tabs select what to view, not the light's operating
-mode. On classic fixtures, select the matching mode with the device's mode
-control and press Reload to read its schedule; the card never switches modes
-just to populate a tab.
-
-Automatic groups channel levels into Day and Night sections, with sunrise and
-sunset start/end times and a switch for the night shutoff.
-Professional shows the saved timepoints as selectable buttons, with a time
-input for the selected point and buttons to add or delete one. Lights with timed
-effects have a third tab for their times, effect, weekdays and on/off switch.
-Times follow the fixture's local clock.
-Changes stay in the card
-until **Save changes** is pressed; moving between timepoints or tabs keeps
-unsaved edits. Reloading asks before discarding edits. Saving
-writes explicitly and checks fresh readback of the whole schedule.
-Sunrise/sunset windows must not overlap and can last at most four hours.
-Two Professional timepoints cannot share a time. If the fixture schedule changed
-after loading, reload it before saving.
-
-**Load a schedule** fills the tab with one of FluvalConnect's three presets for
-the light's family, or with a schedule you kept with **Save as…**. Those are
-stored in Home Assistant, not on the light, and are offered for every light of
-the same product. The light changes only when you press **Save changes**.
-**Preview on light** runs through the schedule stored on the light, not through
-unsaved edits. The light must be in the mode of the tab you are on; see
-[Preview](#preview-experimental).
-
-Saving requires a Home Assistant administrator. Drafts are never written
-automatically. Adding or deleting timepoints, switching the night shutoff on or
-off, presets and timed effects follow the app's code and have not been tried on
-a real light.
 
 ### Write whole schedules (experimental)
 

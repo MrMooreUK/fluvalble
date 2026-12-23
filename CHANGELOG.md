@@ -17,12 +17,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Experimental actions that replace the light's whole Auto, Professional or
   timed-effect schedule: `fluvalble.set_native_auto_schedule`,
   `fluvalble.set_native_pro_schedule` and `fluvalble.set_native_effect_schedule`.
-- The schedule card can add and delete Professional timepoints, switch the night
+- The dashboard card can add and delete Professional timepoints, switch the night
   shutoff on or off, edit timed effects, load FluvalConnect's preset schedules,
   keep named schedules in Home Assistant and start or stop the preview. These
   parts are experimental.
 - First-generation lights show their advertised firmware version in device
   information.
+
+### Changed
+
+- The dashboard card, now called **Fluval light**, looks like the light screen of the
+  FluvalConnect app and also has manual control: a dial, one dot per channel, on/off,
+  presets P1-P4 and weather effects. Its tabs Man, Auto and Pro are the light's modes,
+  so pressing one changes the mode. Every change is saved from its own dialog instead
+  of with **Save changes**. Cards already on a dashboard keep working.
 
 ### Fixed
 

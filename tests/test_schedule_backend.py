@@ -1234,6 +1234,44 @@ def test_readback_tells_the_card_what_the_light_can_store():
     assert [empty[key] for key in keys] == [0, None, False]
 
 
+@pytest.mark.parametrize("transport", _LAMPS)
+def test_get_schedule_names_the_entities_of_the_manual_controls(transport):
+    """The ids are looked up by the unique ids the platforms really register."""
+    from custom_components.fluvalble import light, number, scene, select
+
+    device = _storing_device(transport)
+    platforms = {"light": light, "number": number, "scene": scene, "select": select}
+    ids = {
+        (platform, DOMAIN, entity._attr_unique_id): f"{platform}.renamed_{entity.attr}"
+        for platform, module in platforms.items()
+        for entity in module.create_entities(device)
+    }
+    registry = SimpleNamespace(
+        async_get_entity_id=lambda *key: ids.get(key),
+        async_get=lambda entity_id: SimpleNamespace(device_id="device of " + entity_id),
+    )
+    with patch.dict(
+        sys.modules, {"homeassistant.helpers.entity_registry": SimpleNamespace(async_get=lambda _: registry)}
+    ):
+        payload = asyncio.run(_async_schedule_payload(_FakeHass(device), "entry_1"))
+        missing = asyncio.run(_async_schedule_payload(_FakeHass(), "entry_1"))
+
+    assert payload["fixture"]["entities"] == {
+        "device_id": "device of light.renamed_light",
+        "light": "light.renamed_light",
+        "mode": "select.renamed_mode",
+        "channels": [f"number.renamed_{channel}" for channel in device.numbers()],
+        "presets": [f"scene.renamed_manual_preset_{slot}" for slot in range(1, 5)],
+    }
+    assert missing["fixture"]["entities"] == {
+        "device_id": None,
+        "light": None,
+        "mode": None,
+        "channels": [],
+        "presets": [None] * 4,
+    }
+
+
 def test_effect_window_without_weekdays_stays_readable():
     windows = protocol.decode_wifi_effect_schedule({123: bytes((0x80, 20, 0, 20, 30, 3)).ljust(42, b"\0")})
     assert _normalize_effect_schedule(windows)[0]["weekdays"] == []
