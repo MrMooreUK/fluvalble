@@ -243,6 +243,12 @@ the FluvalConnect app, with its own drawings, and besides the schedules it also 
 manual control. A card added earlier as **Fluval schedule colours** becomes this
 card by itself.
 
+The same screen also opens when you tap the light entity anywhere in Home
+Assistant, in place of the standard light popup. **Standard view** at its bottom
+opens the standard popup with history and settings. This relies on a frontend
+event that Home Assistant does not document; if a later version changes it, the
+standard popup simply opens as before.
+
 The three tabs are the light's modes. The card shows the mode the light is in, and
 **pressing a tab changes the mode of the light**.
 

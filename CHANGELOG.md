@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   presets P1-P4 and weather effects. Its tabs Man, Auto and Pro are the light's modes,
   so pressing one changes the mode. Every change is saved from its own dialog instead
   of with **Save changes**. Cards already on a dashboard keep working.
+- Tapping a Fluval light entity opens that same screen instead of the standard light
+  popup; **Standard view** in it opens the standard popup.
 
 ### Fixed
 

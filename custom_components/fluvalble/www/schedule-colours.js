@@ -773,6 +773,26 @@ class FluvalScheduleColoursEditor extends HTMLElement {
 for(const [name,component] of [['fluval-schedule-colours-editor',FluvalScheduleColoursEditor],['fluval-schedule-colours',FluvalScheduleColours]])if(!customElements.get(name))customElements.define(name,component);
 window.customCards=window.customCards||[];
 if(!window.customCards.some(x=>x.type==='fluval-schedule-colours'))window.customCards.push({type:'fluval-schedule-colours',name:'Fluval light',description:'Control a Fluval light and edit the schedules it stores, laid out like the FluvalConnect app.',preview:false});
+// The popup of a Fluval light shows this card instead of the standard light popup.
+// shortcut: 'hass-more-info' is not a documented frontend API; if Home Assistant changes it, the standard popup opens as before.
+if(!window.fluvalLightPopup){window.fluvalLightPopup=true;window.addEventListener('hass-more-info',event=>{
+  const id=event.detail?.entityId,home=()=>document.querySelector('home-assistant'),hass=home()?.hass,entity=hass?.entities?.[id];
+  const entry=hass?.devices?.[entity?.device_id]?.config_entries?.[0];
+  if(event.detail.fluvalStandard||entity?.platform!=='fluvalble'||!id.startsWith('light.')||!entry)return;
+  event.stopImmediatePropagation();
+  const dialog=document.createElement('dialog'),card=document.createElement('fluval-schedule-colours'),bar=document.createElement('div');
+  dialog.setAttribute('aria-label','Fluval light');dialog.style.cssText='padding:0;border:0;border-radius:12px;background:#080c1f;width:min(460px,100vw);max-width:100vw;max-height:100dvh;overflow:auto';
+  bar.style.cssText='display:flex;justify-content:space-between;padding:0 12px 12px';
+  const button=(text,action)=>{const el=document.createElement('button');el.type='button';el.textContent=text;el.style.cssText='min-height:40px;padding:0 16px;border:1px solid #33416e;border-radius:24px;background:#101525;color:#fff;font:inherit;cursor:pointer';el.onclick=action;bar.append(el);};
+  button('Standard view',()=>{dialog.close();home().dispatchEvent(new CustomEvent('hass-more-info',{detail:{entityId:id,fluvalStandard:true},bubbles:true,composed:true}));});
+  button('Close',()=>dialog.close());
+  card.setConfig({type:'custom:fluval-schedule-colours',entry_id:entry});card.hass=hass;
+  // shortcut: nothing tells a popup outside a dashboard that the states changed, so it looks twice a second while open.
+  const timer=setInterval(()=>{const now=home()?.hass;if(now&&now!==card._hass)card.hass=now;},500);
+  dialog.addEventListener('close',()=>{clearInterval(timer);dialog.remove();});
+  dialog.addEventListener('click',click=>{if(click.target===dialog)dialog.close();});
+  dialog.append(card,bar);document.body.append(dialog);dialog.showModal();
+},true);}
 }
 
 function waitForHomeAssistant(attempt=0) {
