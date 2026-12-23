@@ -19,6 +19,22 @@ from custom_components.fluvalble import (
 from custom_components.fluvalble import binary_sensor, button, light, number, select, sensor, switch
 
 
+def test_home_assistant_closing_stops_the_preview():
+    async def run():
+        from custom_components.fluvalble import _stop_preview_with_home_assistant
+
+        device = SimpleNamespace(async_stop_preview=AsyncMock())
+        runtime = FluvalRuntimeData(device=device)
+        bus = SimpleNamespace(async_listen_once=MagicMock())
+        _stop_preview_with_home_assistant(SimpleNamespace(bus=bus), runtime)
+        event, stop = bus.async_listen_once.call_args.args
+        assert event == "homeassistant_stop"
+        await stop(None)
+        device.async_stop_preview.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def test_unload_stops_the_preview_and_cleans_runtime():
     async def run():
         from custom_components.fluvalble import async_unload_entry

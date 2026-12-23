@@ -656,6 +656,30 @@ def test_preview_starts_stops_and_leaves_the_mode_alone(transport):
     asyncio.run(run())
 
 
+def test_a_running_preview_keeps_the_bluetooth_link_open_and_alive():
+    async def run():
+        from custom_components.fluvalble.core.client import Client
+
+        class Lamp(_PreviewLamp, Client):
+            ping = MagicMock()
+            disconnect = AsyncMock()
+
+        device = _preview_device("spp")
+        device.client = Lamp(device)
+        device._active_time = -1  # disconnect after use
+        await device.async_start_preview()
+        await asyncio.sleep(0.25)
+        assert device.preview_running
+        # A current light plays the preview itself and stops it when the link closes.
+        Lamp.ping.assert_called()
+        Lamp.disconnect.assert_not_awaited()
+        assert await device.async_stop_preview()
+        await device._disconnect_after_use()
+        Lamp.disconnect.assert_awaited()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("transport", ["facebd", "spp", "classic4"])
 def test_preview_ends_by_itself_with_the_natural_end_value(transport):
     async def run():

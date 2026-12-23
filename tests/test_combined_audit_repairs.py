@@ -599,7 +599,8 @@ async def test_a_schedule_is_not_written_after_a_report_was_dropped(changed):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reported", ["in parts", "whole", "whole, then the connection was lost", "whole, then an effect"]
+    "reported",
+    ["in parts", "whole", "whole, then the connection was lost", "whole, then an effect", "whole, with old levels"],
 )
 async def test_levels_are_confirmed_by_one_whole_report_or_a_new_read(reported):
     device = make_device(545, "spp")
@@ -611,6 +612,8 @@ async def test_levels_are_confirmed_by_one_whole_report_or_a_new_read(reported):
     if reported == "in parts":
         part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50})
         part({7: 50, 14: 0})
+    elif "old" in reported:
+        part({1: 0, 3: 10, 4: 10, 5: 10, 6: 10, 7: 10, 14: 0})
     else:
         part({1: 0, 3: 50, 4: 50, 5: 50, 6: 50, 7: 50, 14: 0})
     if "lost" in reported:
@@ -619,8 +622,9 @@ async def test_levels_are_confirmed_by_one_whole_report_or_a_new_read(reported):
         part({14: 1})
     device.async_refresh_state = AsyncMock(return_value=False)
     assert await device._async_confirm_manual(dict.fromkeys(device.numbers(), 50), mark) is (reported == "whole")
-    if reported in ("in parts", "whole, then the connection was lost"):
+    if reported in ("in parts", "whole, then the connection was lost", "whole, with old levels"):
         # Parts do not add up to one state, and neither does a report from a connection that is gone.
+        # A light can also answer the level packet with its state from before it.
         device.async_refresh_state.assert_awaited_once_with(manual=True)
     else:
         device.async_refresh_state.assert_not_awaited()
@@ -819,6 +823,31 @@ async def test_levels_cached_before_a_dropped_report_are_not_used_to_fill_in_or_
         assert not await device.async_save_manual_preset(2)
     device._async_send_packet.assert_not_awaited()
     assert "lost track" in device.diagnostics["last_error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", ["automatic", "off"])
+async def test_a_report_dropped_by_the_mode_or_on_packet_does_not_narrow_a_request_for_every_level(before):
+    device = make_device(545, "spp")
+    device.client = SimpleNamespace(state_stale=False, last_error=None)
+    report(device, "spp", [10] * 5)
+    if before == "automatic":
+        device.values["mode"] = "automatic"
+    else:
+        device.values["led_on_off"] = False
+    sent = []
+
+    async def send(packet, **_):
+        sent.append(packet)
+        device.client.state_stale = True  # the light's report straddled this packet
+        return True
+
+    device._async_send_packet = send
+    device._async_remember_manual = AsyncMock()
+    asked = dict(zip(device.numbers(), [30, 10, 10, 10, 10]))
+    assert await device.async_set_channels(asked)
+    # The cache says only one level differs; the light may hold others, so all five are sent.
+    assert sent[1:] == [protocol.spp_all_zone_packet([30, 10, 10, 10, 10])]
 
 
 def _spp_link(levels):

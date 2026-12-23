@@ -1716,13 +1716,16 @@ class Device:
         old_values = dict(self.values)
         targets = {channel: max(0, min(100, int(values.get(channel, self.values[channel])))) for channel in channels}
         changed_channels = [channel for channel, value in targets.items() if int(old_values.get(channel, -1)) != value]
-        single_channel = changed_channels[0] if len(changed_channels) == 1 and not force else None
+        # Levels cached before a dropped report cannot say which channels differ.
+        narrow = len(changed_channels) == 1 and not force and not self._state_stale()
+        single_channel = changed_channels[0] if narrow else None
         for channel, value in targets.items():
             self.values[channel] = value
         ok = await self._async_send_channel_state(
             old_values,
             force_power=force,
             single_channel=single_channel,
+            whole=set(values) == set(channels),
         )
         if ok:
             mark = self._level_mark
@@ -1851,6 +1854,8 @@ class Device:
             revisions.get("losses") != self.connection_losses
             or self._whole_manual_reports == revisions.get("whole")
             or self.values.get("mode") != "manual"
+            # First-generation lights can answer a level packet with their state from before it.
+            or any(self.values.get(channel) != value for channel, value in expected.items())
         ) and not await self.async_refresh_state(manual=True):
             return False
         return (
@@ -1915,6 +1920,7 @@ class Device:
         *,
         force_power: bool = False,
         single_channel: str | None = None,
+        whole: bool = False,
     ) -> bool:
         """Send the current channel values to the controller."""
         channel_index = self.numbers().index(single_channel) if single_channel is not None else None
@@ -1947,6 +1953,9 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+                # The On packet can drop a report; a request for every channel is then sent whole.
+                if whole and self._state_stale():
+                    channel_index = None
             packet = (
                 protocol.wifi_single_zone_packet(channel_index, channel_values[channel_index])
                 if channel_index is not None and single_channel is not None
@@ -1962,6 +1971,9 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+                # The On packet can drop a report; a request for every channel is then sent whole.
+                if whole and self._state_stale():
+                    channel_index = None
             packet = (
                 protocol.spp_single_zone_packet(channel_index, channel_values[channel_index])
                 if channel_index is not None and single_channel is not None
