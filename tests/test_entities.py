@@ -957,6 +957,23 @@ def _classic_manual_state(effect_id, levels, *, power=True):
     return packet + bytes([checksum])
 
 
+def test_an_effect_does_not_trust_the_mix_from_before_another_mode():
+    """Manual was selected again, but the light did not answer from there."""
+
+    async def scenario():
+        device, _, _, _ = _classic_after_effect_off()
+        del device._fresh_manual_bank
+        assert device.decode_update_packet(_classic_manual_state(0, [20, 40, 60, 80]))
+        automatic = bytes((0x68, 5, 1, 6, 0, 6, 30)) + bytes(4) + bytes((20, 0, 20, 30)) + bytes(4 + 3 + 6)
+        assert device.decode_update_packet(protocol.old_packet(automatic))
+        device.values.update(mode="manual", effect=None)
+        device.async_refresh_state = AsyncMock(return_value=False)
+        assert not await device.async_set_effect("Full moon")
+        assert device.diagnostics["status"] == "manual_channels_unavailable"
+
+    asyncio.run(scenario())
+
+
 def test_mix_set_in_the_app_replaces_the_one_remembered_for_an_effect():
     async def scenario():
         device, entity, packets, _ = _classic_after_effect_off()

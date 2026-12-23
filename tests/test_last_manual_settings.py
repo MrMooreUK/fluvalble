@@ -868,7 +868,7 @@ def test_a_classic_effect_waits_for_the_mix_it_would_replace(mode):
         device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb", last_error=None)
         # Manual can have been selected without an answer from the light.
         device.values["mode"] = mode
-        device._control_readback_revision["mode"] = 1
+        device._classic_reported_mode = "automatic"
         device._async_send_packet = AsyncMock(return_value=True)
         for _ in range(2):
             assert not await device.async_set_effect("Full moon")

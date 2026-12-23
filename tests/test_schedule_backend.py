@@ -1634,6 +1634,86 @@ def test_a_change_reported_just_before_the_write_stops_it(transport, change, mes
     asyncio.run(run())
 
 
+def _notify(lamp, *fields):
+    """The light reports only these fields of its state."""
+    packet = protocol.cbor_map({field: lamp.state[field] for field in fields})
+    lamp.device.decode_update_packet((b"\xd2" if lamp.spp_transport else b"") + packet)
+
+
+@pytest.mark.parametrize("when", ["before the write", "after the readback"])
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
+def test_a_change_of_only_the_day_colours_counts(transport, when):
+    async def run():
+        device = _storing_device(transport)
+        await device.async_refresh_state(schedule="active")
+        baseline = editor_schedule(device.values["native_auto_schedule"])
+        lamp, send, read = device.client, device.client.send_now, device.client.request_state
+        day = protocol.SPP_AUTO_DAY_LEVELS_KEY if transport == "spp" else protocol.WIFI_AUTO_DAY_LEVELS_KEY
+
+        def change():
+            lamp.state[day] = bytes([79] * lamp.count)
+            _notify(lamp, day)
+
+        async def notified(data, **options):
+            if when == "before the write":
+                change()
+            return await send(data, **options)
+
+        async def overtaken(*, state_validator=None):
+            await read()
+            if lamp.sent:
+                change()
+            return state_validator is None or state_validator(dict(lamp.state))
+
+        lamp.send_now, lamp.request_state = notified, overtaken
+        with pytest.raises(ValueError, match="Schedule changed" if when == "before the write" else "did not confirm"):
+            await async_save_schedule(device, "auto", {**baseline, "day_levels": [80] * lamp.count}, baseline=baseline)
+        assert len(lamp.sent) == (when == "after the readback")
+        assert device.values["native_auto_schedule"]["day_levels"] == [79] * lamp.count
+
+    asyncio.run(run())
+
+
+def test_a_schedule_reported_in_parts_is_unknown_until_the_parts_fit():
+    device = _storing_device("facebd")
+    lamp = device.client
+    # Parts of a schedule that was never complete say nothing.
+    _notify(lamp, *protocol.WIFI_AUTO_KEYS[:4])
+    assert device.values.get("native_auto_schedule") is None
+    asyncio.run(device.async_refresh_state())
+    revisions = dict(device._schedule_revisions)
+    lamp.state.update({120: 5, 121: [360, 600, 720, 1080, 1320], 122: bytes([7] * 20)})
+    _notify(lamp, 120)
+    assert device.values["native_pro_schedule"] is None
+    _notify(lamp, 121, 122)
+    assert [point["minute"] for point in device.values["native_pro_schedule"]] == lamp.state[121]
+    # Only a complete report counts as a fresh schedule.
+    assert device._schedule_revisions == revisions
+
+
+@pytest.mark.parametrize("transport", ["facebd", "mqtt", "spp"])
+def test_a_preview_whose_start_was_cancelled_is_still_stopped(transport):
+    async def run():
+        device = _preview_device(transport)
+        lamp, send, started = device.client, device.client.send_now, asyncio.Event()
+
+        async def stuck(data, **options):
+            await send(data, **options)
+            started.set()
+            await asyncio.Event().wait()
+
+        lamp.send_now = stuck
+        start = asyncio.create_task(device.async_start_preview())
+        await started.wait()
+        start.cancel()
+        await asyncio.gather(start, return_exceptions=True)
+        lamp.send_now = send
+        assert await device.async_stop_preview()
+        assert lamp.sent == list(_PREVIEW_FRAMES[transport][:2])
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("reachable", [True, False])
 def test_stop_as_the_first_command_waits_until_the_protocol_is_known(reachable):
     async def run():

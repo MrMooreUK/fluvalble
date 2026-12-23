@@ -32,6 +32,14 @@ WIFI_PRO_COUNT_KEY = 120
 WIFI_PRO_TIMES_KEY = 121
 WIFI_PRO_LEVELS_KEY = 122
 WIFI_SCHEDULED_EFFECT_KEY = 123
+WIFI_AUTO_KEYS = (
+    WIFI_AUTO_SUNRISE_KEY,
+    WIFI_AUTO_SUNSET_KEY,
+    WIFI_AUTO_SLEEP_KEY,
+    WIFI_AUTO_DAY_LEVELS_KEY,
+    WIFI_AUTO_NIGHT_LEVELS_KEY,
+)
+WIFI_PRO_KEYS = (WIFI_PRO_COUNT_KEY, WIFI_PRO_TIMES_KEY, WIFI_PRO_LEVELS_KEY)
 WIFI_MIN_PRO_POINTS = 4
 WIFI_MAX_PRO_POINTS = 12
 WIFI_MAX_EFFECT_WINDOWS = 7
@@ -52,6 +60,13 @@ SPP_PRO_SCHEDULE_KEY = 13
 SPP_EFFECT_KEY = 14
 SPP_MANUAL_KEY = SPP_EFFECT_KEY
 SPP_EFFECT_SCHEDULE_KEY = 15
+SPP_AUTO_KEYS = (
+    SPP_AUTO_SUNRISE_KEY,
+    SPP_AUTO_SUNSET_KEY,
+    SPP_AUTO_SLEEP_KEY,
+    SPP_AUTO_DAY_LEVELS_KEY,
+    SPP_AUTO_NIGHT_LEVELS_KEY,
+)
 SPP_MIN_PRO_POINTS = 4
 SPP_MAX_PRO_POINTS = 12
 SPP_MAX_EFFECT_WINDOWS = 7
@@ -154,16 +169,7 @@ def decode_wifi_auto_schedule(
     channel_count: int = 4,
 ) -> dict[str, Any] | None:
     """Decode FACEBD native Auto fields into the integration schedule shape."""
-    if channel_count not in (4, 5) or not all(
-        key in data
-        for key in (
-            WIFI_AUTO_SUNRISE_KEY,
-            WIFI_AUTO_SUNSET_KEY,
-            WIFI_AUTO_SLEEP_KEY,
-            WIFI_AUTO_DAY_LEVELS_KEY,
-            WIFI_AUTO_NIGHT_LEVELS_KEY,
-        )
-    ):
+    if channel_count not in (4, 5) or not all(key in data for key in WIFI_AUTO_KEYS):
         return None
     sunrise = _decode_minute_pair(data.get(WIFI_AUTO_SUNRISE_KEY), sunrise=True)
     sunset = _decode_minute_pair(data.get(WIFI_AUTO_SUNSET_KEY), sunrise=False)

@@ -236,6 +236,9 @@ class Device:
         # Immutable readback projections, separate from editable schedule and
         # manual channel caches used by commands.
         self._reported_schedule_points: dict[str, tuple[tuple[int, tuple[int, ...]], ...]] = {}
+        self._classic_reported_mode: str | None = None
+        # The raw schedule fields a current light reported last.
+        self._schedule_fields: dict[int, Any] = {}
         self._scheduled_power_off = False
         self._control_readback_revision = {key: 0 for key in ("mode", "led_on_off", *NUMBERS)}
         self._clock_sync_started = False
@@ -364,8 +367,10 @@ class Device:
             self.cancel_channel_mode_restore()
             curve: tuple[tuple[int, tuple[int, ...]], ...] = ()
             if self._uses_wifi_protocol() or self._uses_spp_protocol():
+                # A refused or cancelled start may still have reached the light.
+                self._preview_stop_owed = True
                 self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(0))
-                if self._preview_stop_owed:  # it may still have reached the light
+                if self._preview_stop_owed:
                     raise ValueError(self.command_error_message())
             else:
                 curve = await self._async_read_preview_curve(mode)
@@ -837,6 +842,21 @@ class Device:
         )
         return True
 
+    def _merge_schedule_fields(
+        self, data: dict[int, Any], key: str, fields: tuple[int, ...], decode: Callable[..., Any]
+    ) -> bool:
+        """Apply a report of some fields of a known schedule; its other fields are older, so it is not a fresh one."""
+        reported = {field: data[field] for field in fields if field in data}
+        self._schedule_fields.update(reported)
+        if not reported or not self._schedule_revisions[key]:
+            return False
+        # None when the fields do not fit together: the schedule is unknown until the rest arrives.
+        schedule = decode(self._schedule_fields, channel_count=self._resolved_channel_count())
+        if schedule == self.values.get(key):
+            return False
+        self.values[key] = self.diagnostics[key] = schedule
+        return True
+
     def uses_classic_scheduled_state(self) -> bool:
         """Whether the active classic mode omits live channel/power readback."""
         return (
@@ -1285,9 +1305,8 @@ class Device:
 
         classic = not spp and not facebd
         packets: list[tuple[str, bytes]] = []
-        # A classic light reports the user's mix in Manual mode only; it may never have answered there yet.
-        reported = self._control_readback_revision
-        if self.values.get("mode") != "manual" or (classic and reported["mode"] and not reported["channel_1"]):
+        # A classic light reports the user's mix in Manual mode only, so its last answer must be from there.
+        if self.values.get("mode") != "manual" or (classic and self._classic_reported_mode not in (None, "manual")):
             packets.append(
                 (
                     "mode",
@@ -2951,7 +2970,7 @@ class Device:
             self._scheduled_power_off = False
         elif MODES[mode] == "manual" and not self.values.get("effect") and any(self._channel_values()):
             static_mix = self._channel_snapshot()
-        self.values["mode"] = MODES[mode]
+        self.values["mode"] = self._classic_reported_mode = MODES[mode]
         self._control_readback_revision["mode"] += 1
         self.diagnostics["native_schedule_protocol"] = "classic"
         # A classic packet describes just one mode. Keep its schedule and
@@ -3092,6 +3111,11 @@ class Device:
                 )
                 or updated
             )
+            for key, fields, decode in (
+                ("native_auto_schedule", protocol.WIFI_AUTO_KEYS, protocol.decode_wifi_auto_schedule),
+                ("native_pro_schedule", protocol.WIFI_PRO_KEYS, protocol.decode_wifi_pro_schedule),
+            ):
+                updated = self._merge_schedule_fields(data, key, fields, decode) or updated
             if isinstance(record := data.get(protocol.WIFI_SCHEDULED_EFFECT_KEY), bytes):
                 self.effect_record = record
             updated = (
@@ -3160,6 +3184,11 @@ class Device:
             professional=pro_schedule,
         ):
             updated = True
+        for key, fields, decode in (
+            ("native_auto_schedule", protocol.SPP_AUTO_KEYS, protocol.decode_spp_auto_schedule),
+            ("native_pro_schedule", (protocol.SPP_PRO_SCHEDULE_KEY,), protocol.decode_spp_pro_schedule),
+        ):
+            updated = self._merge_schedule_fields(data, key, fields, decode) or updated
         if auto_schedule is not None and self.uses_plant_spectrum():
             self.diagnostics["plant_pro_auto_schedule"] = auto_schedule
         if pro_schedule is not None and self.uses_plant_spectrum():
