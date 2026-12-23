@@ -2042,7 +2042,6 @@ class Device:
         return await self._async_set_switch_prepared(attr, value)
 
     async def _async_set_switch_prepared(self, attr: str, value: bool) -> bool:
-        readback_revision = self._control_readback_revision.get(attr, 0)
         effect_cleared = True
         if (
             attr == "led_on_off"
@@ -2061,6 +2060,8 @@ class Device:
                 for channel in self.numbers():
                     if self._control_readback_revision[channel] == revisions[channel]:
                         self.values[channel] = 0
+        # Only a report after the switch command says what it did.
+        readback_revision = self._control_readback_revision.get(attr, 0)
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_switch_packet(value))
         elif self._uses_spp_protocol():

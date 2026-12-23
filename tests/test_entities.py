@@ -957,6 +957,27 @@ def _classic_manual_state(effect_id, levels, *, power=True):
     return packet + bytes([checksum])
 
 
+def test_off_counts_when_the_light_reported_on_while_its_effect_was_cleared():
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        device.values["led_on_off"] = True
+        assert await device.async_set_effect("Full moon")
+        packets.clear()
+
+        async def send(packet):
+            packets.append(packet)
+            if packet == protocol.old_all_zone_packet([0] * 4):
+                assert device.decode_update_packet(_classic_manual_state(0, [0] * 4))
+            return True
+
+        device._async_send_packet = AsyncMock(side_effect=send)
+        await entity.async_turn_off()
+        assert packets == [protocol.old_all_zone_packet([0] * 4), protocol.old_switch_packet(False)]
+        assert device.values["led_on_off"] is False
+
+    asyncio.run(scenario())
+
+
 def test_an_effect_does_not_trust_the_mix_from_before_another_mode():
     """Manual was selected again, but the light did not answer from there."""
 
