@@ -23,8 +23,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   parts are experimental.
 - First-generation lights show their advertised firmware version in device
   information.
-- Per-fixture BLE connection modes: disconnect when idle (unchanged default),
-  disconnect after use, or keep connected.
 
 ### Fixed
 
@@ -46,6 +44,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of coming back at 100 % neutral. This also works when Home Assistant
   restarts in between, or when the effect was started from Automatic. An effect is
   not started while the light does not report that mix.
+
+## [0.0.19] - 2026-12-23
+
+### Added
+
+- Per-fixture BLE connection modes: disconnect when idle (unchanged default),
+  disconnect after use, or keep connected.
+
+### Changed
+
+- New Tank + Light brand icon, wordmark lockups and README banner, rendered
+  from one master by `scripts/render_brand.py`. Marketplace and HACS listings
+  pick up the new icon from the next release.
+
+### Fixed
+
 - Serialize BLE disconnect and reconnect. On classic fixtures, skip the
   initial readback for plain power-on only when a nonzero Manual bank or
   scheduled mode is already confirmed.
