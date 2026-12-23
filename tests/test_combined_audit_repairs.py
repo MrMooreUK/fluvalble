@@ -274,6 +274,68 @@ async def test_a_report_begun_before_the_query_does_not_answer_it(transport, pro
     assert await read_schedule()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["start the effect", "clear the effect", "set the mode", "set the levels"])
+async def test_a_report_from_while_a_packet_waited_does_not_say_what_the_packet_did(command):
+    from tests.test_entities import _classic_manual_state
+
+    levels = [20, 40, 60, 80]
+    device, client, light = _classic_power_fixture(328)
+    client._session_initialized = True
+    running = command == "clear the effect"
+    assert client._dispatch_update(_classic_manual_state(9 if running else 0, levels))
+    if running:
+        device.effect_off_mix = dict(zip(device.numbers(), levels))
+    sent = []
+    client._write_packet.side_effect = lambda _uuid, packet: sent.append(packet.hex())
+
+    def old_report_once():
+        client._wait_for_command_gap.side_effect = None
+        assert client._dispatch_update(_classic_manual_state(9 if running else 0, levels))
+
+    client._wait_for_command_gap.side_effect = old_report_once
+    if command == "start the effect":
+        assert await device.async_set_effect("Full moon")
+        assert device.values["effect"] == "Full moon"
+        assert device.effect_off_mix == dict(zip(device.numbers(), levels))
+    elif command == "clear the effect":
+        await light.async_turn_off()
+        assert device._channel_values() == [0, 0, 0, 0]
+        await light.async_turn_on()
+        assert sent[-1] == protocol.old_all_zone_packet(levels).hex()
+    elif command == "set the mode":
+        assert await device.async_select_option("mode", "automatic")
+        assert device.values["mode"] == "automatic"
+    else:
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 50))
+        assert device._channel_values() == [50, 50, 50, 50]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cut_short_does_not_swallow_the_next_reply():
+    device, client, _ = _classic_power_fixture(545)
+    device._uses_spp_protocol = lambda: True
+    client.raw_facebd = client.spp_transport = True
+    client.command_write_uuid = "0000fff2-0000-1000-8000-00805f9b34fb"
+    client.request_state = type(client).request_state.__get__(client)
+    client.ensure_connected = AsyncMock(return_value=True)
+    device.async_refresh_state = type(device).async_refresh_state.__get__(device)
+    count = len(device.numbers())
+    fields = {1: 1, 8: bytes((6, 0, 30)), 9: bytes((20, 30, 30)), 10: b"\xff\xff", 11: bytes(count), 12: bytes(count)}
+    packet = b"\xd2" + protocol.cbor_map(fields)
+    replies = [(packet[:20],), (packet[:20], packet[20:])]
+
+    def reply(*_):
+        for chunk in replies.pop(0):
+            client.notify_callback(None, bytearray(chunk))
+
+    client._write_packet.side_effect = reply
+    with patch("custom_components.fluvalble.core.client.STATE_NOTIFY_TIMEOUT", 0.01):
+        assert not await device.async_refresh_state(schedule="native_auto_schedule")
+        assert not client.raw_receive_buffer
+        assert await device.async_refresh_state(schedule="native_auto_schedule")
+
+
 def test_classic_receive_buffer_discards_orphans_and_resets_on_disconnect():
     from custom_components.fluvalble.core.client import MAX_CLASSIC_RECEIVE_BUFFER
     from custom_components.fluvalble.core.encryption import encrypt

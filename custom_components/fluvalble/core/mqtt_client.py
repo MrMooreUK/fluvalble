@@ -127,6 +127,7 @@ class MqttClient:
         self._refresh_requested = asyncio.Event()
         self._stopping = False
         self._online = False
+        self._connection_lost = False
         self._request_id = 0
 
     async def start(self) -> None:
@@ -152,6 +153,7 @@ class MqttClient:
             self._refresh_requested.set()
         else:
             self._online = False
+            self._connection_lost = True
             self._observed_state.clear()
             self._usable_state = False
             if self.status_callback:
@@ -237,16 +239,22 @@ class MqttClient:
             self._observed_state = {}
             self._usable_state = False
             self._state_update_event.clear()
+            self._connection_lost = False
             if before_read is not None:
                 before_read()
             try:
                 await self._publish("property_get")
                 async with asyncio.timeout(STATE_TIMEOUT if timeout is None else timeout):
-                    while not (
-                        self._usable_state
-                        and self._state_matches(expected_state)
-                        and (state_validator is None or state_validator(self.observed_state))
-                    ):
+                    while True:
+                        if self._connection_lost:
+                            # What came before the connection was lost does not go with what comes after it.
+                            raise ConnectionError("Home Assistant MQTT broker is disconnected")
+                        if (
+                            self._usable_state
+                            and self._state_matches(expected_state)
+                            and (state_validator is None or state_validator(self.observed_state))
+                        ):
+                            break
                         await self._state_update_event.wait()
                         self._state_update_event.clear()
                         if self._stopping:

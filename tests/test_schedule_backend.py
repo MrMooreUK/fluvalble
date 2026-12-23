@@ -1781,6 +1781,45 @@ def test_timed_effects_that_turned_unreadable_are_not_replaced(transport, save):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("save", ["card", "action"])
+@pytest.mark.parametrize("kind", ["auto", "professional"])
+@pytest.mark.parametrize("transport", ["classic4", "classic5"])
+def test_a_classic_schedule_that_turned_unreadable_is_not_replaced(transport, kind, save):
+    async def run():
+        device = _storing_device(transport, mode=2 if kind == "professional" else 1)
+        lamp, send = device.client, device.client.send_now
+        key = "native_pro_schedule" if kind == "professional" else "native_auto_schedule"
+        await device.async_refresh_state(schedule=key)
+        baseline = editor_schedule(device.values[key])
+
+        async def overtaken(data, **options):
+            # Three points, or a sunrise that ends after five hours: the light holds them, they are not read here.
+            if kind == "professional":
+                lamp.pro = bytes((3,)) + lamp.pro[1 : 1 + 3 * (lamp.count + 2)]
+            else:
+                lamp.auto = bytes((6, 0, 11, 0)) + lamp.auto[4:]
+            await lamp.request_state()
+            return await send(data, **options)
+
+        lamp.send_now = overtaken
+        with pytest.raises((ValueError, HomeAssistantError), match="Schedule changed|cannot be read"):
+            if save == "action" and kind == "auto":
+                await _act(device, "set_native_auto_schedule", schedule=_auto(device))
+            elif save == "action":
+                await _act(
+                    device, "set_native_pro_schedule", points=_points(device, "06:00", "10:00", "18:00", "22:00")
+                )
+            elif kind == "auto":
+                await async_save_schedule(device, kind, dict(baseline, day_levels=[77] * lamp.count), baseline=baseline)
+            else:
+                await async_save_schedule(
+                    device, kind, [{**point, "channel_1": 77} for point in baseline], baseline=baseline
+                )
+        assert not lamp.sent and device.values[key] is None
+
+    asyncio.run(run())
+
+
 def test_a_schedule_reported_in_parts_is_unknown_until_the_parts_fit():
     device = _storing_device("facebd")
     lamp = device.client

@@ -212,6 +212,7 @@ class Device:
         self.values["led_on_off"] = False
         self.values["effect"] = None
         self._effect_readback_revision = 0
+        self._send_mark: dict[str, int] | None = None
         # The last timed-effect record a FACEBD light reported, empty windows included.
         self.effect_record = b""
         # Raw stored payload, validated lazily because the channel count of an
@@ -1370,8 +1371,7 @@ class Device:
         for kind, packet in packets:
             if kind == "power" and self.values.get("led_on_off"):
                 continue
-            revisions = dict(self._control_readback_revision)
-            effect_revision = self._effect_readback_revision
+            revisions = self._mark_send()
             if not await self._async_send_packet(packet, still_valid=take_mix if kind == "effect" else None):
                 self._keep_effect_mix(restore)
                 return False
@@ -1398,7 +1398,7 @@ class Device:
                     self._set_diagnostic_error("power_unconfirmed", "Fixture readback did not confirm power On")
                     return False
 
-        unreported = self._effect_readback_revision == effect_revision
+        unreported = self._effect_readback_revision == revisions["effect"]
         if unreported:
             self.values["effect"] = effect
         self._keep_effect_mix(restore)
@@ -1647,7 +1647,6 @@ class Device:
         needs_manual_bank = brightness is not None
 
         if self.values.get("mode") != "manual":
-            readback_revisions = dict(self._control_readback_revision)
             needs_manual_bank = needs_manual_bank or set(values) != set(self.numbers())
             previous_mode = cast(Any, self.values.get("mode"))
             if (
@@ -1657,16 +1656,17 @@ class Device:
                 and previous_mode in {"automatic", "professional"}
             ):
                 self._channel_restore_mode = previous_mode
-            mode_revision = self._control_readback_revision["mode"]
-            if self._uses_wifi_protocol():
-                ok = await self._async_send_packet(protocol.wifi_mode_packet(MODE_TO_CODE["manual"]))
-            elif self._uses_spp_protocol():
-                ok = await self._async_send_packet(protocol.spp_mode_packet(MODE_TO_CODE["manual"]))
-            else:
-                ok = await self._async_send_packet(protocol.old_mode_packet(MODE_TO_CODE["manual"]))
-            if not ok:
+            build_mode = (
+                protocol.wifi_mode_packet
+                if self._uses_wifi_protocol()
+                else protocol.spp_mode_packet
+                if self._uses_spp_protocol()
+                else protocol.old_mode_packet
+            )
+            readback_revisions = self._mark_send()
+            if not await self._async_send_packet(build_mode(MODE_TO_CODE["manual"])):
                 return False
-            if self._control_readback_revision["mode"] == mode_revision:
+            if self._control_readback_revision["mode"] == readback_revisions["mode"]:
                 self.values["mode"] = "manual"
             elif self.values.get("mode") != "manual":
                 self._set_diagnostic_error("manual_mode_unconfirmed", "Fixture readback did not confirm Manual mode")
@@ -1903,7 +1903,6 @@ class Device:
                     self.values[channel] = old_values[channel]
 
         async def power(value: bool) -> bool:
-            revision = self._control_readback_revision["led_on_off"]
             builder = (
                 protocol.wifi_switch_packet
                 if self._uses_wifi_protocol()
@@ -1911,8 +1910,9 @@ class Device:
                 if self._uses_spp_protocol()
                 else protocol.old_switch_packet
             )
+            sent = self._mark_send()
             ok = await self._async_send_packet(builder(value))
-            if ok and self._control_readback_revision["led_on_off"] == revision:
+            if ok and self._control_readback_revision["led_on_off"] == sent["led_on_off"]:
                 self.values["led_on_off"] = value
             return ok
 
@@ -1927,6 +1927,7 @@ class Device:
                 if channel_index is not None and single_channel is not None
                 else protocol.wifi_all_zone_packet(channel_values)
             )
+            written = self._mark_send()
             ok = await self._async_send_packet(packet)
             channels_written = ok
             if ok and not any_channel_on and (force_power or self.values["led_on_off"]):
@@ -1941,6 +1942,7 @@ class Device:
                 if channel_index is not None and single_channel is not None
                 else protocol.spp_all_zone_packet(channel_values)
             )
+            written = self._mark_send()
             ok = await self._async_send_packet(packet)
             channels_written = ok
             if ok and not any_channel_on and (force_power or self.values["led_on_off"]):
@@ -1952,11 +1954,17 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+            written = self._mark_send()
             ok = await self._async_send_packet(protocol.old_all_zone_packet(channel_values))
             channels_written = ok
             if ok and not any_channel_on and self.values["led_on_off"]:
                 ok = await power(False)
 
+        if channels_written:
+            # A report from before the packet left put the levels from before it back in the cache.
+            for index, channel in enumerate(self.numbers()):
+                if channel_index in (None, index) and self._control_readback_revision[channel] == written[channel]:
+                    self.values[channel] = channel_values[index]
         if not ok:
             # A power/mode command may already have succeeded. Never roll
             # those fields back because a later channel write failed.
@@ -2071,14 +2079,14 @@ class Device:
             # The APK exits weather through manual channels. Hardware product
             # 328 confirmed zero-then-Off clears weather retained by bare Off.
             # Still attempt Off if the preceding channel write fails.
-            revisions = dict(self._control_readback_revision)
+            revisions = self._mark_send()
             effect_cleared = await self._async_send_packet(protocol.old_all_zone_packet([0] * len(self.numbers())))
             if effect_cleared:
                 for channel in self.numbers():
                     if self._control_readback_revision[channel] == revisions[channel]:
                         self.values[channel] = 0
         # Only a report after the switch command says what it did.
-        readback_revision = self._control_readback_revision.get(attr, 0)
+        sent = self._mark_send()
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_switch_packet(value))
         elif self._uses_spp_protocol():
@@ -2090,7 +2098,7 @@ class Device:
             # Reconnect/verification may have supplied newer fixture state.
             # No optimistic mutation was made, so there is nothing to undo.
             return False
-        if self._control_readback_revision.get(attr, 0) == readback_revision:
+        if self._control_readback_revision.get(attr, 0) == sent.get(attr, 0):
             self.values[attr] = value
         if attr == "led_on_off" and not self.values[attr] and self.values.get("effect"):
             self._clear_effect_state()
@@ -2115,11 +2123,11 @@ class Device:
     async def _async_restore_effect_off_mix(self) -> bool:
         """Write the pre-effect mix after power On; staging it while off does not survive."""
         mix = self.effect_off_mix or {}
-        revisions = dict(self._control_readback_revision)
 
         def still_dark() -> bool:
             return self.values.get("mode") == "manual" and not any(self._channel_values())
 
+        revisions = self._mark_send()
         if not await self._async_send_packet(
             protocol.old_all_zone_packet([mix[c] for c in self.numbers()]), still_valid=still_dark
         ):
@@ -2144,11 +2152,11 @@ class Device:
             )
             return False
 
-        revision = self._control_readback_revision.get("daylight_saving_time", 0)
+        sent = self._mark_send()
         if not await self._async_send_packet(protocol.wifi_dst_packet(enabled)):
             return False
 
-        if self._control_readback_revision.get("daylight_saving_time", 0) == revision:
+        if self._control_readback_revision.get("daylight_saving_time", 0) == sent.get("daylight_saving_time", 0):
             self.values["daylight_saving_time"] = enabled
         self.diagnostics["daylight_saving_time"] = self.values.get("daylight_saving_time")
         for handler in self.updates_component:
@@ -2345,7 +2353,7 @@ class Device:
             _LOGGER.warning("Cannot set Fluval mode before BLE device is available")
             return False
 
-        readback_revision = self._control_readback_revision[attr]
+        sent = self._mark_send()
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_mode_packet(MODE_TO_CODE[option]))
         elif self._uses_spp_protocol():
@@ -2356,7 +2364,7 @@ class Device:
         if ok:
             # Preserve readback received during reconnect or verification;
             # only commit our requested mode once the write succeeds.
-            if self._control_readback_revision[attr] == readback_revision:
+            if self._control_readback_revision[attr] == sent[attr]:
                 self.values[attr] = option
             self._scheduled_power_off = False
             if not self._uses_wifi_protocol() and not self._uses_spp_protocol():
@@ -2560,14 +2568,32 @@ class Device:
             _LOGGER.warning("%s did not take the preview stop; the next command sends it again", self.name)
         return ok
 
+    def _report_counts(self) -> dict[str, int]:
+        return {**self._control_readback_revision, "effect": self._effect_readback_revision}
+
+    def _mark_send(self) -> dict[str, int]:
+        """Count the light's reports so far, for the packet sent next.
+
+        The counts are brought up to date when that packet leaves: a report that came while it
+        waited for its turn does not say what the packet did.
+        """
+        self._send_mark = self._report_counts()
+        return self._send_mark
+
     async def _async_send_packet(
         self, packet: bytes, *, verify: bool = True, still_valid: Callable[[], bool] | None = None
     ) -> bool:
         """Send one already-built command packet, unless still_valid says no right before it leaves."""
+        mark, self._send_mark = self._send_mark, None
         if not await self._async_ensure_client() or self.client is None:
             _LOGGER.warning("Cannot send Fluval state before BLE device is available")
             return False
         client = self.client
+
+        def leaving() -> bool:
+            if mark is not None:
+                mark.update(self._report_counts())
+            return still_valid is None or still_valid()
 
         _LOGGER.debug(
             "Sending Fluval packet via %s (facebd=%s raw=%s): %s",
@@ -2577,7 +2603,7 @@ class Device:
             packet.hex(),
         )
         expected_state = self._expected_state_for_packet(packet)
-        if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=still_valid):
+        if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=leaving):
             self._set_diagnostic_error(
                 "write_failed",
                 client.last_error or "BLE write failed",
@@ -3042,6 +3068,9 @@ class Device:
                 self._keep_effect_mix(static_mix)  # an effect started in the app
         elif self.values["mode"] == "automatic":
             auto_schedule = protocol.decode_old_auto_schedule(body, channel_count=channel_count)
+            if auto_schedule is None:
+                # Stored on the light but not readable here: what was read before no longer holds.
+                self.values["native_auto_schedule"] = self.diagnostics["native_auto_schedule"] = None
             self._record_native_schedule_readback(protocol_name="classic", auto=auto_schedule)
             self._record_native_effect_schedule_readback(
                 protocol_name="classic",
@@ -3049,6 +3078,8 @@ class Device:
             )
         elif self.values["mode"] == "professional":
             pro_schedule = protocol.decode_old_pro_schedule(body, channel_count=channel_count)
+            if pro_schedule is None:
+                self.values["native_pro_schedule"] = self.diagnostics["native_pro_schedule"] = None
             self._record_native_schedule_readback(protocol_name="classic", professional=pro_schedule)
             self._record_native_effect_schedule_readback(
                 protocol_name="classic",

@@ -431,6 +431,29 @@ async def test_a_reply_before_the_broker_went_away_does_not_mark_the_light_onlin
 
 
 @pytest.mark.asyncio
+async def test_a_read_does_not_join_reports_from_two_broker_connections(broker):
+    c = client()
+    await c.start()
+    part = {protocol.WIFI_MODE_KEY: STATE[protocol.WIFI_MODE_KEY]}
+    rest = {key: value for key, value in STATE.items() if key not in part}
+    reported = {}
+    c.update_callback = lambda packet: reported.update(protocol.decode_cbor_map(packet)) or True
+
+    async def publish(*_, **__):
+        c._message(SimpleNamespace(payload=report(part), retain=False))
+        c._broker_status(False)
+        c._broker_status(True)  # back before the read looks again; the mode above is from the lost connection
+        c._message(SimpleNamespace(payload=report(rest), retain=False))
+
+    broker.async_publish.side_effect = publish
+    assert not await c.request_state(state_validator=lambda _state: set(reported) == set(STATE))
+    assert not c._online and "disconnected" in c.last_error
+    broker.async_publish.side_effect = lambda *_, **__: c._message(SimpleNamespace(payload=report(STATE), retain=False))
+    assert await c.request_state()
+    await c.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_report_from_before_the_read_is_not_counted(broker):
     c = client()
     await c.start()

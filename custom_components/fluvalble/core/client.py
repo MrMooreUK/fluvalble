@@ -860,6 +860,9 @@ class Client:
                     while not complete():
                         event.clear()
                         await event.wait()
+            if not complete() and self.spp_transport:
+                # The first part of the next reply cannot be told from more of a reply that was cut short.
+                self.raw_receive_buffer = b""
             return complete()
         finally:
             if self._read_restart is start:

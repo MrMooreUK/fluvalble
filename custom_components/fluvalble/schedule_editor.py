@@ -109,12 +109,15 @@ async def _async_write_schedule(device, kind, build, *, baseline=_ANY_BASELINE, 
             check()
             if device.values.get("mode") not in modes:
                 raise ValueError(f"Select {mode_name} mode on the light first")
-            if kind == "effects" and device.values.get(key) is None:
+            stored = device.values.get(key)
+            changed = baseline is not _ANY_BASELINE and normalize(stored) != baseline
+            if stored is None and (kind == "effects" or not changed):
                 # Reported since the read above; an action must not replace what cannot be read either.
-                raise ValueError("The light reported timed effects that cannot be read. Reload before saving")
-            if baseline is not _ANY_BASELINE and normalize(device.values.get(key)) != baseline:
+                what = "timed effects" if kind == "effects" else "a schedule"
+                raise ValueError(f"The light reported {what} that cannot be read. Reload before saving")
+            if changed:
                 raise ValueError("Schedule changed. Reload it before saving")
-            return build(device.values.get(key), transport, len(device.numbers()))
+            return build(stored, transport, len(device.numbers()))
 
         expected, packet = prepare()
         if packet:
