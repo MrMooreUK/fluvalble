@@ -172,6 +172,8 @@ const capital=word=>word[0].toUpperCase()+word.slice(1);
 const MODES={manual:['Man','Manual'],automatic:['Auto','Automatic','auto'],professional:['Pro','Professional','professional']};
 const canonical=value=>JSON.stringify(value,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort()):v);
 const same=(a,b)=>canonical(a)===canonical(b);
+// The mix each light's dial dimmed, per config entry: a popup is a new card every time it opens.
+const mixes={};
 const clock=minute=>({hour:Math.floor(minute/60),minute:minute%60});
 const minutes=value=>value.hour*60+value.minute;
 const format=minute=>String(Math.floor(minute/60)).padStart(2,'0')+':'+String(minute%60).padStart(2,'0');
@@ -276,7 +278,7 @@ class FluvalScheduleColours extends HTMLElement {
     return this.run(()=>this.request({type:'fluvalble/get_schedule',entry_id:this.entry,refresh,schedule:'effects'},refresh?35000:10000),data=>{
       const mode=data.fixture.mode||'manual';// What is open belongs to the mode the light has left.
       if(mode!==this.mode){this.endPreview();this.closeDialogs();}
-      Object.assign(this,{fixture:data.fixture,library:data.library,raw:data.colour_editor,mode,mix:{}});
+      Object.assign(this,{fixture:data.fixture,library:data.library,raw:data.colour_editor,mode,mix:mixes[this.entry]??={}});
       if(refresh&&!data.refresh_ok)throw Error('Could not read the light. Check its connection and try Reload.');
     },'Reading…');
   }
@@ -293,7 +295,8 @@ class FluvalScheduleColours extends HTMLElement {
   action(service,message,data={}){return this.run(()=>this._hass.callService('fluvalble',service,{entry_id:this.entry,...data},undefined,false),()=>message);}
   // One change is written at once; baseline is what the light had when the change was made.
   async save(kind,value,note='',baseline=this.raw[kind]){
-    if(same(value,baseline)){this.tell('The light already has this.');return true;}
+    const entry=this.entry;
+    if(same(value,this.raw[kind])){this.tell('The light already has this.');return true;}
     const saved=await this.run(()=>this._hass.callWS({type:'fluvalble/save_schedule',entry_id:this.entry,schedule:kind,value,baseline}),({schedule})=>{
       this.raw[kind]=schedule;return 'Saved to the light.'+note;
     },'Saving…');
@@ -303,7 +306,7 @@ class FluvalScheduleColours extends HTMLElement {
     if(!saved&&(unread||unsure||changed)){
       if(!unsure)this.closeDialogs();
       const read=await this.load(unread);
-      if(read||unread)this.tell(!read?'The light did not confirm the change and could not be read again. The change may be stored; press Reload.':unread?'The light did not confirm the change. The card now shows what the light has stored; check it.':unsure?'The light did not confirm the change. The card shows what the light has stored; you can save again.':'The light had another schedule than the card showed, so nothing was written. The card now shows the light’s schedule; check it before you change it again.',true);
+      if(entry===this.entry&&(read||unread))this.tell(!read?'The light did not confirm the change and could not be read again. The change may be stored; press Reload.':unread?'The light did not confirm the change. The card now shows what the light has stored; check it.':unsure?'The light did not confirm the change. The card shows what the light has stored; you can save again.':'The light had another schedule than the card showed, so nothing was written. The card now shows the light’s schedule; check it before you change it again.',true);
       if(!unsure)this.status.focus();
     }
     return saved;
@@ -385,6 +388,7 @@ class FluvalScheduleColours extends HTMLElement {
     const value=()=>channel===null?Math.max(...levels.map(level=>level??0)):levels[channel]??0;
     // With no channel selected the mix is kept: every channel moves in proportion to the brightest one.
     // A low level rounds a mix away, so the mix from before is used for as long as the levels are still the ones this dial set.
+    // At 0 the light switches off, and the dial that did it may turn it up again.
     let kept;
     const set=level=>{
       const from=mine()?before:[...levels];kept=channel===null?same(from,mix.sent)?mix.from:from:null;
@@ -701,7 +705,7 @@ class FluvalScheduleColours extends HTMLElement {
   empty(text){element(this.body,'p','empty',text);}
   renderManual(){
     const {light,presets}=this.entities,state=this.state(light),levels=[...this.levels()];
-    const dial=this.mixer(this.body,{size:295,height:284,levels,channel:this.channel,allowed:()=>this.isOn(),mix:this.mix,onselect:channel=>{this.channel=channel;},onchange:()=>this.setLevels(levels)});
+    const dial=this.mixer(this.body,{size:295,height:284,levels,channel:this.channel,allowed:()=>(same(levels,this.mix.sent)&&!levels.some(Boolean))||this.isOn(),mix:this.mix,onselect:channel=>{this.channel=channel;},onchange:()=>this.setLevels(levels)});
     const on=state?.state==='on',power=this.iconButton(dial,'power','Light',()=>this.run(()=>this.call('light',on?'turn_off':'turn_on',{entity_id:light})),'power',30);
     power.setAttribute('aria-pressed',String(on));power.title=on?'Turn the light off':'Turn the light on';power.disabled=!state||state.state==='unavailable';
     if(presets.some(Boolean)){

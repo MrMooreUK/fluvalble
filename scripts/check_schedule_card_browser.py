@@ -134,7 +134,9 @@ async def main():
                 window.auto={sunrise:{hour:6,minute:0,ramp:60},sunset:{hour:18,minute:0,ramp:60},sleep:null,
                     day_levels:[50,50,50,50,50],night_levels:[5,5,5,5,5]};
                 window.light=(levels,mode='manual',admin=true,stored=auto)=>{
-                    const states={'light.l':{state:'on',attributes:{}},'select.m':{state:mode,attributes:{}}};
+                    // The integration switches the light off when every channel is 0.
+                    const power=levels.some(Boolean)?'on':'off';
+                    const states={'light.l':{state:power,attributes:{}},'select.m':{state:mode,attributes:{}}};
                     levels.forEach((level,i)=>{states[ids[i]]={state:String(level),attributes:{}};});
                     const fixture={mode,channels:ids.map((_,i)=>'Emitter '+(i+1)),effect_options:[],effect_windows:0,
                         professional_points:[4,12],night_shutoff:true,
@@ -168,11 +170,12 @@ async def main():
             await show(ring, [0, 0, 0, 100, 4])
             await ring.press("ArrowDown")
             assert await sent() == [[0, 0, 0, 99, 4]]
-            # Turned all the way down and up again, the mix is the one from before.
+            # Turned all the way down and up again, the mix is the one from before, also after Reload.
             await show(ring, [100, 50, 30, 5, 4])
             await ring.press("Home")
             assert await sent() == [[0] * 5]
             await show(ring, [0] * 5)
+            assert await page.evaluate("card.load()")
             await ring.press("End")
             assert await sent() == [[100, 50, 30, 5, 4]]
             # A fast drag is followed.
@@ -247,8 +250,12 @@ async def main():
                 refusal='Fixture readback did not confirm the saved schedule. Reload before retrying';
                 light([10,10,10,10,10],'automatic',true,changed);
                 const saved=await card.save('auto',{...auto,sleep:{hour:20,minute:0}},'',auto);
-                return {saved,read:calls.at(-1).refresh,shown:card.raw.auto.sleep,dialogs:card.dialogs.length,
+                const result={saved,read:calls.at(-1).refresh,shown:card.raw.auto.sleep,dialogs:card.dialogs.length,
                     message:card.message};
+                // Putting the old value back is a change as well: the light has something else now.
+                const saves=()=>calls.filter(call=>call.type==='fluvalble/save_schedule').length,before=saves();
+                await card.save('auto',auto,'',auto);
+                return {...result,again:saves()-before};
             }""")
             assert unsure == {
                 "saved": False,
@@ -256,6 +263,7 @@ async def main():
                 "shown": {"hour": 21, "minute": 0},
                 "dialogs": 1,
                 "message": "The light did not confirm the change. The card shows what the light has stored; you can save again.",
+                "again": 1,
             }, unsure
             await page.keyboard.press("Escape")
             # A card that leaves the page stops its preview clock, and offers Preview again when it is put back.
