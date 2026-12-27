@@ -227,6 +227,7 @@ class Device:
         self._control_readback_revision = {key: 0 for key in ("mode", "led_on_off", *NUMBERS)}
         self._clock_sync_started = False
         self._clock_sync_offset: timedelta | None = None
+        self._clock_sent_offset: timedelta | None = None
         self._clock_resync_task: asyncio.Task[None] | None = None
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
@@ -2141,14 +2142,16 @@ class Device:
 
     async def _async_send_clock_command(self) -> bool:
         """Send only the fixture clock command used before the APK state read."""
+        now = self._local_now()
+        self._clock_sent_offset = now.utcoffset()
         if self._uses_wifi_protocol():
-            packet = protocol.wifi_clock_packet(self._local_now())
+            packet = protocol.wifi_clock_packet(now)
         elif self._uses_spp_protocol():
             # FluvalConnect treats current Plant and Reef fixtures as mesh
             # lights and writes the raw clock frame to their FFF2 endpoint.
-            packet = protocol.mesh_clock_packet(self._local_now())
+            packet = protocol.mesh_clock_packet(now)
         else:
-            packet = protocol.old_clock_packet(self._local_now())
+            packet = protocol.old_clock_packet(now)
         return await self._async_send_packet(packet, verify=False)
 
     async def _async_finish_clock_sync(self, state: dict[int, object]) -> bool:
@@ -2160,7 +2163,9 @@ class Device:
 
         self._clock_synced = True
         self._clock_sync_started = False
-        self._clock_sync_offset = self._local_now().utcoffset()
+        # Retain the offset actually sent. The local offset can change while
+        # the BLE operation awaits completion at a daylight-saving boundary.
+        self._clock_sync_offset = self._clock_sent_offset
         self.diagnostics.update(
             {
                 "status": "clock_synced",
