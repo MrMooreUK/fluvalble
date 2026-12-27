@@ -1812,7 +1812,11 @@ async def test_preset_scenes_appear_for_a_light_first_heard_and_identified_after
     async def forward(entry, _platforms):
         await scene.async_setup_entry(hass, entry, added.extend)
 
-    hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
+    hass = SimpleNamespace(
+        data={},
+        config_entries=SimpleNamespace(async_forward_entry_setups=forward),
+        async_create_background_task=lambda coroutine, name: asyncio.create_task(coroutine),
+    )
     for helper in (
         "_migrate_legacy_registry_entries",
         "_sync_connection_diagnostic_registry_entries",
@@ -1839,6 +1843,17 @@ async def test_preset_scenes_appear_for_a_light_first_heard_and_identified_after
     info.advertisement.manufacturer_data = _PRODUCT_545
     heard(info, None)
     assert [entity.attr for entity in added] == [f"manual_preset_{slot}" for slot in range(1, 5)]
+    # Discovery must not register another poller when product identity arrives.
+    runtime = entry.runtime_data
+    assert len(runtime.background_tasks) == 1
+    runtime.unloading = True
+    pending = [*runtime.background_tasks, runtime.device.client.connect_task]
+    for task in pending:
+        if task is not None:
+            task.cancel()
+    await asyncio.gather(*(task for task in pending if task is not None), return_exceptions=True)
+    await runtime.device.client.stop()
+    assert not runtime.background_tasks
 
 
 def test_product_281_uses_active_apk_reef_labels_and_spectrum():
