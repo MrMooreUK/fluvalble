@@ -23,7 +23,7 @@ CONF_WIFI_MAC = "wifi_mac"
 NATIVE_MQTT_PRODUCT_ID = 532
 MAX_MESSAGE_BYTES = 16384
 STATE_TIMEOUT = 5.0
-_WRITABLE_KEYS = frozenset({52, 99, 101, 102, 103, 104, 109, *range(110, 119), 120, 121, 122})
+_WRITABLE_KEYS = frozenset({52, 99, 101, 102, 103, 104, 109, *range(110, 124)})
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -117,7 +117,6 @@ class MqttClient:
         self.last_verification_mismatches: dict[int, dict[str, object]] = {}
         self._observed_state: dict[int, object] = {}
         self._usable_state = False
-        self._connection_lost = False
         self._state_update_event = asyncio.Event()
         self._command_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
@@ -128,6 +127,7 @@ class MqttClient:
         self._refresh_requested = asyncio.Event()
         self._stopping = False
         self._online = False
+        self._connection_lost = False
         self._request_id = 0
 
     async def start(self) -> None:
@@ -178,6 +178,7 @@ class MqttClient:
         if packet is not None:
             state = protocol.decode_cbor_map(packet)
             if state:
+                # One field of a split schedule means nothing alone; keep it for the maps that follow.
                 self._usable_state = self.update_callback(packet) or self._usable_state
                 self._observed_state.update(state)
                 self.last_confirmed_state = self.observed_state
@@ -231,32 +232,35 @@ class MqttClient:
                     return True
             return False
 
-    async def request_state(self, expected_state=None, *, state_validator=None, timeout=None) -> bool:
+    async def request_state(self, expected_state=None, *, state_validator=None, before_read=None, timeout=None) -> bool:
         """Require fresh state, accumulating split maps within this read only."""
         await self._preempt_poll()
         async with self._read_lock:
             self._observed_state = {}
             self._usable_state = False
-            self._connection_lost = False
             self._state_update_event.clear()
+            self._connection_lost = False
+            if before_read is not None:
+                before_read()
             try:
                 await self._publish("property_get")
                 async with asyncio.timeout(STATE_TIMEOUT if timeout is None else timeout):
-                    while not (
-                        self._usable_state
-                        and self._state_matches(expected_state)
-                        and (state_validator is None or state_validator(self.observed_state))
-                    ):
+                    while True:
                         if self._connection_lost:
-                            raise ConnectionError("Home Assistant MQTT broker disconnected during read")
+                            # What came before the connection was lost does not go with what comes after it.
+                            raise ConnectionError("Home Assistant MQTT broker is disconnected")
+                        if (
+                            self._usable_state
+                            and self._state_matches(expected_state)
+                            and (state_validator is None or state_validator(self.observed_state))
+                        ):
+                            break
                         await self._state_update_event.wait()
                         self._state_update_event.clear()
                         if self._stopping:
                             return False
                         if not self._broker_connected():
                             raise ConnectionError("Home Assistant MQTT broker is disconnected")
-                if self._connection_lost:
-                    raise ConnectionError("Home Assistant MQTT broker disconnected during read")
                 if self._stopping:
                     return False
                 self.last_error = None
@@ -271,13 +275,16 @@ class MqttClient:
                     self.status_callback(False)
                 return False
 
-    async def send_now(self, data, *, expected_state=None, verify=True) -> bool:
+    async def send_now(self, data, *, expected_state=None, verify=True, pace=True, still_valid=None) -> bool:
         async with self._command_lock:
             await self._preempt_poll()
             self.last_write_verified = False
             self.last_write_targets = []
             self.last_expected_state = dict(expected_state or {})
             if not await self.ensure_connected():
+                return False
+            if still_valid is not None and not still_valid():
+                self.last_error = "The light reported a change before the command was sent"
                 return False
             try:
                 await self._publish("property_set", bytes(data))

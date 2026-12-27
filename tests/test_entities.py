@@ -28,6 +28,7 @@ from custom_components.fluvalble import (
     sensor,
     switch,
 )
+from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
 
 
@@ -71,7 +72,7 @@ def _make_device(*, active_time: int = 120):
 
 
 def test_turn_off_only_sends_power_command():
-    """Retiring previews must not introduce an intermediate colour write."""
+    """Turning off must not introduce an intermediate colour write."""
 
     async def run():
         device = _make_device()
@@ -81,7 +82,7 @@ def test_turn_off_only_sends_power_command():
         await entity.async_turn_off()
         device.async_set_switch.assert_awaited_once_with("led_on_off", False)
         device.async_apply_channels.assert_not_awaited()
-        assert not hasattr(device, "async_stop_preview")
+        assert not device.preview_running
 
     asyncio.run(run())
 
@@ -96,7 +97,7 @@ def test_create_entities_for_platforms():
     assert len(button.create_entities(device)) == 3
     assert len(binary_sensor.create_entities(device)) == 1
     assert len(light.create_entities(device)) == 1
-    assert scene.create_entities(device) == []
+    assert [entity.attr for entity in scene.create_entities(device)] == [f"manual_preset_{n}" for n in range(1, 5)]
     channel_entities = number.create_entities(device)
     assert [entity._attr_name for entity in channel_entities] == [
         "Red",
@@ -917,3 +918,265 @@ def test_registry_lookup_older_ha_is_scoped_to_config_entry():
         lookup.assert_called_once_with(registry, "entry_1")
     with patch.object(integration.dr, "async_entries_for_config_entry", return_value=[unrelated], create=True):
         assert integration._registry_device_for_entry(registry, entry, device) is None
+
+
+def _classic_after_effect_off():
+    """A 328 running an effect over a 20/40/60/80 mix, then turned off; returns sent packets too."""
+    device = _make_device()
+    device.product_id = 328
+    device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb", last_error=None)
+    device.values.update(channel_1=20, channel_2=40, channel_3=60, channel_4=80)
+    device.async_refresh_state = AsyncMock(return_value=True)
+    device._fresh_manual_bank = lambda revisions: True
+    device.async_try_classic_power_on = AsyncMock(return_value=None)
+    packets = []
+
+    async def send(packet, *, still_valid=None):
+        assert still_valid is None or still_valid()
+        packets.append(packet)
+        return True
+
+    device._async_send_packet = AsyncMock(side_effect=send)
+    entity = light.FluvalLight(device, "light")
+
+    async def run():
+        assert await device.async_set_effect("Full moon")
+        await entity.async_turn_off()
+        packets.clear()
+
+    return device, entity, packets, run
+
+
+def _classic_manual_state(effect_id, levels, *, power=True):
+    """One decrypted 4-channel Manual readback."""
+    body = bytes([0, power, effect_id])
+    body += b"".join((level * 10).to_bytes(2, "little") for level in levels) + bytes(16)
+    packet = protocol.OLD_READ_PARAMS + body
+    checksum = 0
+    for byte in packet:
+        checksum ^= byte
+    return packet + bytes([checksum])
+
+
+def test_off_counts_when_the_light_reported_on_while_its_effect_was_cleared():
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        device.values["led_on_off"] = True
+        assert await device.async_set_effect("Full moon")
+        packets.clear()
+
+        async def send(packet, **_):
+            packets.append(packet)
+            if packet == protocol.old_all_zone_packet([0] * 4):
+                assert device.decode_update_packet(_classic_manual_state(0, [0] * 4))
+            return True
+
+        device._async_send_packet = AsyncMock(side_effect=send)
+        await entity.async_turn_off()
+        assert packets == [protocol.old_all_zone_packet([0] * 4), protocol.old_switch_packet(False)]
+        assert device.values["led_on_off"] is False
+
+    asyncio.run(scenario())
+
+
+def test_an_effect_does_not_trust_the_mix_from_before_another_mode():
+    """Manual was selected again, but the light did not answer from there."""
+
+    async def scenario():
+        device, _, _, _ = _classic_after_effect_off()
+        del device._fresh_manual_bank
+        assert device.decode_update_packet(_classic_manual_state(0, [20, 40, 60, 80]))
+        automatic = bytes((0x68, 5, 1, 6, 0, 6, 30)) + bytes(4) + bytes((20, 0, 20, 30)) + bytes(4 + 3 + 6)
+        assert device.decode_update_packet(protocol.old_packet(automatic))
+        device.values.update(mode="manual", effect=None)
+        device.async_refresh_state = AsyncMock(return_value=False)
+        assert not await device.async_set_effect("Full moon")
+        assert device.diagnostics["status"] == "manual_channels_unavailable"
+
+    asyncio.run(scenario())
+
+
+def test_mix_set_in_the_app_replaces_the_one_remembered_for_an_effect():
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        assert await device.async_set_effect("Full moon")
+        assert device.decode_update_packet(_classic_manual_state(0, [90, 0, 0, 0]))
+        assert device.decode_update_packet(_classic_manual_state(2, [90, 0, 0, 0]))
+        await entity.async_turn_off()
+        packets.clear()
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([90, 0, 0, 0])]
+
+    asyncio.run(scenario())
+
+
+def test_effect_start_remembers_the_mix_its_own_power_readback_reports():
+    async def scenario():
+        device, _, _, _ = _classic_after_effect_off()
+
+        async def send(packet, *, still_valid=None):
+            assert still_valid is None or still_valid()
+            if packet == protocol.old_switch_packet(True):
+                device.decode_update_packet(_classic_manual_state(0, [90, 0, 0, 0]))
+            return True
+
+        device._async_send_packet = AsyncMock(side_effect=send)
+        device.values["led_on_off"] = False
+        assert await device.async_set_effect("Full moon")
+        assert device._effect_restore_channels == {"channel_1": 90, "channel_2": 0, "channel_3": 0, "channel_4": 0}
+
+    asyncio.run(scenario())
+
+
+def test_effect_start_remembers_the_mix_reported_just_before_it():
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        send = device._async_send_packet.side_effect
+        effect = protocol.old_weather_effect_packet(device._native_effect_id("Full moon"))
+
+        async def overtaken(packet, *, still_valid=None):
+            if packet == effect:
+                device.decode_update_packet(_classic_manual_state(0, [90, 0, 0, 0]))
+                assert await send(packet, still_valid=still_valid)
+                return device.decode_update_packet(_classic_manual_state(effect[2], [0] * 4))
+            return await send(packet, still_valid=still_valid)
+
+        device._async_send_packet.side_effect = overtaken
+        assert await device.async_set_effect("Full moon")
+        await entity.async_turn_off()
+        packets.clear()
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([90, 0, 0, 0])]
+
+    asyncio.run(scenario())
+
+
+def test_an_effect_is_not_sent_to_a_light_that_just_left_manual_mode():
+    async def scenario():
+        device, _, packets, _ = _classic_after_effect_off()
+
+        async def switched(packet, *, still_valid=None):
+            if still_valid is not None:
+                device.values["mode"] = "automatic"
+                return still_valid()
+            return True
+
+        device._async_send_packet.side_effect = switched
+        assert not await device.async_set_effect("Full moon")
+        assert not device.values.get("effect")
+
+    asyncio.run(scenario())
+
+
+def test_the_remembered_mix_gives_way_to_one_reported_just_before_it_is_sent():
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        send = device._async_send_packet.side_effect
+
+        async def overtaken(packet, *, still_valid=None):
+            if still_valid is not None:
+                device.decode_update_packet(_classic_manual_state(0, [90, 0, 0, 0]))
+                return still_valid()
+            return await send(packet)
+
+        device._async_send_packet.side_effect = overtaken
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True)]
+        assert [device.values[c] for c in device.numbers()] == [90, 0, 0, 0]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())
+
+
+def test_effect_started_from_automatic_keeps_the_manual_mix():
+    """A classic light reports the Manual channels in Manual mode only, and answers reads, not writes."""
+
+    async def scenario():
+        device, entity, packets, _ = _classic_after_effect_off()
+        del device._fresh_manual_bank
+        device.values.update(mode="automatic", **dict.fromkeys(device.numbers(), 0))
+
+        async def refresh(**_):
+            return device.decode_update_packet(_classic_manual_state(0, [20, 40, 60, 80]))
+
+        device.async_refresh_state = AsyncMock(side_effect=refresh)
+        assert await device.async_set_effect("Full moon")
+        device.async_refresh_state.assert_awaited_once()
+        await entity.async_turn_off()
+        packets.clear()
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+
+    asyncio.run(scenario())
+
+
+def test_all_zero_request_after_effect_off_forgets_the_mix():
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        assert await device.async_set_channels(dict.fromkeys(device.numbers(), 0))
+        packets.clear()
+        await entity.async_turn_on()
+        assert protocol.old_all_zone_packet([20, 40, 60, 80]) not in packets
+
+    asyncio.run(scenario())
+
+
+def test_the_mix_survives_an_on_that_the_light_reports_as_dark():
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        send = device._async_send_packet.side_effect
+
+        async def dark(packet, **options):
+            device.decode_update_packet(_classic_manual_state(0, [0, 0, 0, 0], power=False))
+            return await send(packet, **options)
+
+        device._async_send_packet.side_effect = dark
+        await entity.async_turn_on()
+        device._async_send_packet.side_effect = send
+        packets.clear()
+        await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["light", "switch", "effect_again", "dark_readback"])
+def test_plain_on_after_effect_off_restores_the_users_mix(path):
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        if path == "dark_readback":
+            assert device.decode_update_packet(_classic_manual_state(0, [0, 0, 0, 0], power=False))
+        if path == "effect_again":
+            assert await device.async_set_effect("Lightning")
+            await entity.async_turn_off()
+            packets.clear()
+        if path == "switch":
+            assert await device.async_set_switch("led_on_off", True)
+        else:
+            await entity.async_turn_on()
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+        assert [device.values[c] for c in device.numbers()] == [20, 40, 60, 80]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "levels"),
+    [({ATTR_BRIGHTNESS: 102}, [10, 20, 30, 40]), ({ATTR_RGB_COLOR: (255, 0, 0)}, None)],
+)
+def test_explicit_colour_or_brightness_wins_after_effect_off(kwargs, levels):
+    async def scenario():
+        device, entity, packets, run = _classic_after_effect_off()
+        await run()
+        expected = levels or list(device.channels_from_aquasky_rgb((255, 0, 0), 255).values())
+        await entity.async_turn_on(**kwargs)
+        assert packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet(expected)]
+        assert device.effect_off_mix is None
+
+    asyncio.run(scenario())

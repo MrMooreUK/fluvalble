@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Manual P1-P4 presets stored in Home Assistant for current FACEBD and SPP
+  fixtures, alongside the existing fixture-resident classic presets.
+- Experimental hardware Auto, Professional and timed-effect schedule editing,
+  native schedule preview with explicit stop, and named schedule storage.
+- An optional dashboard schedule card for these functions. The standard Home
+  Assistant light popup is unchanged.
+
 ### Fixed
 
 - Read timed-weather weekdays Sunday first, matching FluvalConnect.
@@ -21,8 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 These interoperability repairs adapt work by [SiavZ](https://github.com/SiavZ)
 from [fluvalble](https://github.com/SiavZ/fluvalble), including commits
 `94ea691`, `3619885`, `ae941c6`, `7a58574`, and the split-MQTT and storage
-repairs in `4d74a1b`, under Apache-2.0. The card redesign and new preview,
-preset, and whole-schedule features are not included.
+repairs in `4d74a1b`, under Apache-2.0. The optional schedule editor, presets,
+preview, and named-schedule implementation adapts SiavZ's `96cc176`; it does
+not include the later popup replacement, App button, permissive discovery,
+longer read timeout, or five-attempt schedule retry policy. Additional
+integration and latency regressions are covered by this branch's tests.
 
 ## [0.0.19] - 2026-12-23
 

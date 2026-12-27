@@ -62,6 +62,7 @@ def _stub_homeassistant():
     vol.Required = _identity
     vol.All = lambda *args, **kwargs: lambda value: value
     vol.Range = lambda *args, **kwargs: lambda value: value
+    vol.Any = lambda *args, **kwargs: lambda value: value
     vol.In = lambda *args, **kwargs: lambda value: value
 
     # ---- homeassistant.exceptions ----
@@ -385,6 +386,22 @@ def _stub_homeassistant():
     ha_event.async_track_point_in_time = MagicMock(return_value=MagicMock())
     ha_event.async_track_time_interval = MagicMock(return_value=MagicMock())
 
+    # ---- homeassistant.helpers.service ----
+    ha_service = types.ModuleType("homeassistant.helpers.service")
+
+    def async_register_admin_service(hass, domain, service, service_func, schema=None):
+        async def admin_handler(call):
+            context = getattr(call, "context", None)
+            if context is not None and context.user_id:
+                user = await hass.auth.async_get_user(context.user_id)
+                if user is None or not user.is_admin:
+                    raise Unauthorized
+            await service_func(call)
+
+        hass.services.async_register(domain, service, admin_handler, schema)
+
+    ha_service.async_register_admin_service = async_register_admin_service
+
     # ---- homeassistant.helpers.config_validation ----
     ha_cv = types.ModuleType("homeassistant.helpers.config_validation")
     ha_cv.config_entry_only_config_schema = lambda domain: _Schema({domain: object})
@@ -418,6 +435,7 @@ def _stub_homeassistant():
         "homeassistant.helpers": ha_helpers,
         "homeassistant.helpers.config_validation": ha_cv,
         "homeassistant.helpers.device_registry": ha_dr,
+        "homeassistant.helpers.service": ha_service,
         "homeassistant.helpers.redact": ha_redact,
         "homeassistant.helpers.entity": ha_entity,
         "homeassistant.helpers.entity_platform": ha_ep,

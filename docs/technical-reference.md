@@ -12,7 +12,7 @@ layout, spectrum profile, neutral emitter, manual-preset support, and native
 effect catalogue. Bluetooth names are display data, not capability evidence.
 The following table is the integration's complete APK-recognized light matrix.
 
-| APK family | Product IDs | Spectrum profile | Channels | Neutral | Effects | P1-P4 | APK controller path |
+| APK family | Product IDs | Spectrum profile | Channels | Neutral | Effects | Presets in the lamp | APK controller path |
 |---|---|---|---:|---:|---:|---:|---|
 | Current Reef-type | 385, 546, 547 | `reef_current` | 5 | 5 | 4 | 0 | FFF0/SPP |
 | Current Plant | 386, 545, 548, 563 | `plant_current` | 5 | 4 | 4 | 0 | FFF0/SPP |
@@ -56,11 +56,13 @@ complete D2 CBOR value before updating fixture state or confirming a command.
 The transport is therefore named `spp` in protocol-neutral diagnostics; the
 former `plant_pro_spp` flag remains as a compatibility alias.
 
-## Native schedule readback
+## Native schedules
 
 Classic/OLD controllers accept 4–10 Professional schedule points. FACEBD and
 FFF0/SPP controllers accept 4–12 points. Readback uses the detected product's
-APK-defined channel order and width. Program these schedules in Fluval Connect.
+APK-defined channel order and width. Known limit: a stored Professional schedule
+with fewer than four points is not read, so it cannot be replaced from Home
+Assistant either. FluvalConnect does read one.
 
 Auto schedules preserve FluvalConnect's midnight wrapping for sunrise and
 sunset ramps. Four-channel product profiles read exactly four day
@@ -68,11 +70,40 @@ and night levels; five-channel profiles use five. Readback is accepted only
 when its packet shape, channel width, point limits, times, ramps, and levels
 fit the corresponding APK controller format.
 
-Timed-effect schedules support up to seven windows, with a weekday assigned to
-no more than one window. The product ID selects either the 11-effect catalogue
-or the four-effect subset. Classic status readback exposes only one embedded
-effect slot, which is not presented as complete fixture-confirmed readback.
-The integration does not provide schedule-writing or preview actions.
+FACEBD firmware 7 and later stores seven timed-effect windows; other lights
+store one. A weekday is assigned to no more than one window. The product ID selects either the 11-effect catalogue
+or the four-effect subset. A classic Auto or Professional report carries one
+effect slot; as in the app, a report without it means no timed effect is stored.
+
+Writing whole schedules is experimental and comes from the app's code only.
+
+| Schedule | Classic/OLD | FACEBD (CBOR keys) | FFF0/SPP (CBOR keys) |
+|---|---|---|---|
+| Auto | `68 07` | 114-118 | 8-12 |
+| Professional | `68 10` | 120-122 | 13 |
+| Timed effects | `68 11` | 123 | 15 |
+
+A timed-effect window is six bytes: flags (bit 0 Sunday to bit 6 Saturday, bit 7
+enabled), start hour and minute, end hour and minute, effect ID. Unused windows
+are zero. Every write needs a fresh read before it and a matching read after it.
+On FACEBD and FFF0/SPP, the Auto action sends every key; an edit in the card sends
+only the keys whose value changes. A light that does not report its mode is not written.
+Timed effects are also not written on a FACEBD light that does not report its
+firmware, or that holds more windows than its reported firmware stores.
+
+The card's presets are the app's factory schedules for the light's spectrum
+profile. Schedules kept with **Save as…** are in Home Assistant's storage file
+`fluvalble.schedules`, per product ID and channel count.
+
+Preview is experimental and comes from the app's code only. FACEBD gets CBOR
+`{119: 0}` and FFF0/SPP `{51: 0}` once, then `1439` to stop or `1440` at the
+natural end. Classic controllers get `68 0B` with 16-bit levels in tenths of a
+percent about every 100 ms, then `68 0C`. A lost connection does not end a preview.
+A stop that did not reach the light is sent again with the next command. **Stop
+preview** and the schedule actions report it; other commands only log it, so a
+light can always be switched off. Over local MQTT a light does not confirm the
+stop, so the action sends it every time: use **Stop preview** again if the light
+plays on.
 
 FACEBD daylight-saving state is reported through CBOR key `99`. Clock
 synchronization sends the Home Assistant host's UTC offset and Unix time using
@@ -83,18 +114,25 @@ The sync runs on each new connection (over local MQTT, after the first state
 read). A connection that stays up is synced again when Home Assistant's UTC
 offset changes; this never opens a Bluetooth connection by itself.
 
-## Classic manual presets
+## Manual presets P1-P4
 
-FluvalConnect exposes four fixture-resident P1-P4 presets only when its product
-routing identifies a controller as `LightType.OLD`. The integration mirrors
-that exact APK product boundary and does not expose these scenes on current
-FACEBD or FFF0/SPP controllers.
+FluvalConnect shows P1-P4 on every light. Controllers it routes as
+`LightType.OLD` keep the four presets in the lamp; for current FACEBD and
+FFF0/SPP controllers the app keeps them on the phone, and the integration keeps
+them in Home Assistant storage, per config entry, next to the last Manual bank.
 
-Each scene applies the channel array returned in the selected preset slot using
-the classic `6804` channel command. The fixture must be on and complete preset
-readback must be available. Saving is intentionally kept as the explicit
-**Save manual preset** action: it uses the APK's zero-based `6806` slot command
-and overwrites memory in the physical fixture.
+On classic controllers each scene applies the channel array returned in the
+selected preset slot using the classic `6804` channel command, and **Save manual
+preset** uses the APK's zero-based `6806` slot command, overwriting memory in the
+physical fixture.
+
+On current controllers saving reads a fresh Manual report first and is refused
+while an effect runs. Recall sends the normal all-channel command. A slot that
+was never saved has an unavailable scene (the app would send 100 % on every
+channel). Stored presets are ignored if the MAC, product or channel layout no
+longer matches, and are deleted with the config entry.
+
+Both kinds need Manual mode to save and the light on to recall.
 
 ## Bluetooth lifecycle and diagnostics
 

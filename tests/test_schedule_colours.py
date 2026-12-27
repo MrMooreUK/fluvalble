@@ -192,7 +192,7 @@ def test_classic_commit_settle_precedes_return(transport, success):
 
     events = []
 
-    async def send(packet):
+    async def send(packet, **_):
         events.append("write")
         return success
 
@@ -220,7 +220,7 @@ def test_editor_registers_static_asset_and_commands_once():
         asyncio.run(async_setup_editor(hass))
     hass.http.register_static_path.assert_called_once()
     frontend.add_extra_js_url.assert_called_once()
-    assert register.call_count == 2
+    assert register.call_count == 4
 
 
 @pytest.mark.parametrize("count", [4, 5])
@@ -388,11 +388,14 @@ def test_editor_time_save_requires_exact_hardware_readback(confirmed):
     expected = replace_schedule_colours(original, channel_count=4, levels=[50] * 4, target="day", times=times)
 
     @asynccontextmanager
-    async def transaction():
+    async def transaction(**_):
         yield
 
     device = SimpleNamespace(
+        product_id=None,
         command_transaction=transaction,
+        async_supersede=AsyncMock(return_value=True),
+        connection_losses=0,
         numbers=lambda: range(4),
         _uses_wifi_protocol=lambda: True,
         _uses_spp_protocol=lambda: False,
@@ -488,7 +491,7 @@ def _save_device(*, values, refresh_results=(True, True), send_result=True, erro
     """Build a fake fixture whose refresh calls return the given results in order."""
 
     @asynccontextmanager
-    async def transaction():
+    async def transaction(**_):
         yield
 
     results = iter(refresh_results)
@@ -497,7 +500,10 @@ def _save_device(*, values, refresh_results=(True, True), send_result=True, erro
         return next(results)
 
     return SimpleNamespace(
+        product_id=None,
         command_transaction=transaction,
+        async_supersede=AsyncMock(return_value=True),
+        connection_losses=0,
         numbers=lambda: range(4),
         _uses_wifi_protocol=lambda: True,
         _uses_spp_protocol=lambda: False,
@@ -526,7 +532,9 @@ def test_editor_save_rejects_mode_mismatch_without_writing(schedule, mode):
     device._async_send_packet.assert_not_awaited()
     connection.send_result.assert_not_called()
     connection.send_error.assert_called_once_with(
-        7, "save_failed", "Select the matching schedule mode on the light before editing"
+        7,
+        "save_failed",
+        f"Select {'Automatic' if schedule == 'auto' else 'Professional'} mode on the light first",
     )
 
 

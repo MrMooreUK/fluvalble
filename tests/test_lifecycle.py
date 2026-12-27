@@ -19,12 +19,29 @@ from custom_components.fluvalble import (
 from custom_components.fluvalble import binary_sensor, button, light, number, select, sensor, switch
 
 
-def test_unload_cleans_runtime_without_preview_support():
+def test_home_assistant_closing_stops_the_preview():
+    async def run():
+        from custom_components.fluvalble import _stop_preview_with_home_assistant
+
+        device = SimpleNamespace(async_stop_preview=AsyncMock())
+        runtime = FluvalRuntimeData(device=device)
+        bus = SimpleNamespace(async_listen_once=MagicMock())
+        _stop_preview_with_home_assistant(SimpleNamespace(bus=bus), runtime)
+        event, stop = bus.async_listen_once.call_args.args
+        assert event == "homeassistant_stop"
+        await stop(None)
+        device.async_stop_preview.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_unload_stops_the_preview_and_cleans_runtime():
     async def run():
         from custom_components.fluvalble import async_unload_entry
 
         device = SimpleNamespace(
             cancel_reachability_refresh=MagicMock(),
+            async_stop_preview=AsyncMock(),
             async_cancel_channel_mode_restore=AsyncMock(),
             client=SimpleNamespace(stop=AsyncMock()),
         )
@@ -36,6 +53,7 @@ def test_unload_cleans_runtime_without_preview_support():
         )
         assert await async_unload_entry(hass, entry)
         device.cancel_reachability_refresh.assert_called_once()
+        device.async_stop_preview.assert_awaited_once()
         device.async_cancel_channel_mode_restore.assert_awaited_once()
         device.client.stop.assert_awaited_once()
         assert "test_entry" not in hass.data[DOMAIN]

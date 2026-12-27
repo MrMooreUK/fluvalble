@@ -13,7 +13,7 @@ import pytest
 from custom_components.fluvalble.config_flow import ConfigFlow, OptionsFlowHandler
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.entity import FluvalEntity
-from custom_components.fluvalble.core.mqtt_client import MqttClient, decode_uplink, native_topic
+from custom_components.fluvalble.core.mqtt_client import MqttClient, _valid_property_set, decode_uplink, native_topic
 from custom_components.fluvalble.core.mqtt_device import MqttDevice
 from custom_components.fluvalble.core.mqtt_provisioning import broker_frame, provisioning_wifi_mac, wifi_frame
 
@@ -388,6 +388,19 @@ async def test_mismatching_readback_is_not_success(broker):
 
 
 @pytest.mark.asyncio
+async def test_a_command_that_is_no_longer_valid_is_not_published(broker):
+    c = client()
+    try:
+        assert await c.ensure_connected()
+        broker.async_publish.reset_mock()
+        assert not await c.send_now(protocol.wifi_switch_packet(True), still_valid=lambda: False)
+        broker.async_publish.assert_not_called()
+        assert "reported a change" in c.last_error
+    finally:
+        await c.stop()
+
+
+@pytest.mark.asyncio
 async def test_broker_disconnect_clears_online_and_blocks_publish(broker):
     c = client()
     assert await c.ensure_connected()
@@ -397,6 +410,57 @@ async def test_broker_disconnect_clears_online_and_blocks_publish(broker):
     assert not await c.send_now(protocol.wifi_switch_packet(False))
     broker.async_publish.assert_not_called()
     assert not c._online
+    await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_before_the_broker_went_away_does_not_mark_the_light_online(broker):
+    c = client()
+    await c.start()
+
+    async def publish(*_, **__):
+        c._message(SimpleNamespace(payload=report(STATE), retain=False))
+        broker.is_connected.return_value = False
+        c._broker_status(False)
+
+    broker.async_publish.side_effect = publish
+    assert not await c.request_state()
+    assert not c._online
+    c.status_callback.assert_called_with(False)
+    await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_read_does_not_join_reports_from_two_broker_connections(broker):
+    c = client()
+    await c.start()
+    part = {protocol.WIFI_MODE_KEY: STATE[protocol.WIFI_MODE_KEY]}
+    rest = {key: value for key, value in STATE.items() if key not in part}
+    reported = {}
+    c.update_callback = lambda packet: reported.update(protocol.decode_cbor_map(packet)) or True
+
+    async def publish(*_, **__):
+        c._message(SimpleNamespace(payload=report(part), retain=False))
+        c._broker_status(False)
+        c._broker_status(True)  # back before the read looks again; the mode above is from the lost connection
+        c._message(SimpleNamespace(payload=report(rest), retain=False))
+
+    broker.async_publish.side_effect = publish
+    assert not await c.request_state(state_validator=lambda _state: set(reported) == set(STATE))
+    assert not c._online and "disconnected" in c.last_error
+    broker.async_publish.side_effect = lambda *_, **__: c._message(SimpleNamespace(payload=report(STATE), retain=False))
+    assert await c.request_state()
+    await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_report_from_before_the_read_is_not_counted(broker):
+    c = client()
+    await c.start()
+    events = []
+    broker.async_publish.side_effect = lambda *_, **__: events.append("read")
+    assert not await c.request_state(before_read=lambda: events.append("before"), timeout=0.01)
+    assert events == ["before", "read"]
     await c.stop()
 
 
@@ -429,6 +493,32 @@ async def test_split_maps_are_accumulated_only_within_fresh_read(broker):
     broker.async_publish.side_effect = split
     assert await c.request_state(state_validator=c.state_validator)
     await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_schedule_split_over_single_field_maps_is_read(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    fields = {103: 1, 114: [360, 390], 115: [1200, 1230], 116: 0xFFFF, 117: b"\1\2\3\4", 118: bytes(4)}
+
+    async def split(*args, **kwargs):
+        for key, value in fields.items():
+            d.client._message(SimpleNamespace(payload=report({key: value}), retain=False))
+
+    try:
+        await d.client.start()
+        d.client._online = True
+        broker.async_publish.side_effect = split
+        assert await d.async_refresh_state(schedule="native_auto_schedule")
+        assert d.values["native_auto_schedule"]["day_levels"] == [1, 2, 3, 4]
+        # Nothing the integration understands is still not an answer.
+        fields = {200: 1}
+        assert not await d.client.request_state()
+    finally:
+        await d.client.stop()
 
 
 @pytest.mark.asyncio
@@ -538,7 +628,7 @@ async def test_mqtt_downlink_allows_only_property_messages(broker):
         ("property_set;url:http", b"x"),
         ("property_set", protocol.cbor_map({200: "http://example.invalid/fw.bin"})),
         ("property_set", protocol.cbor_map({104: True, 201: "ota"})),
-        ("property_set", protocol.cbor_map({123: 1})),
+        ("property_set", protocol.cbor_map({124: 1})),
         ("property_set", protocol.cbor_map({104: "find"})),
         ("property_set", protocol.cbor_map({52: "not-find"})),
         ("property_set", protocol.cbor_map({114: ["unexpected"]})),
@@ -720,8 +810,10 @@ async def test_entry_setup_reload_unload_has_no_ble_registration(broker, monkeyp
         options={"transport": "local_mqtt"},
         runtime_data=None,
     )
+    forget = MagicMock()
     hass = SimpleNamespace(
         data={},
+        bus=SimpleNamespace(async_listen_once=MagicMock(return_value=forget)),
         async_create_background_task=create_background_task,
         config_entries=SimpleNamespace(
             async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True)
@@ -736,7 +828,10 @@ async def test_entry_setup_reload_unload_has_no_ble_registration(broker, monkeyp
     assert await integration.async_setup_entry(hass, entry)
     first = entry.runtime_data.device.client
     attach.assert_called_once()
+    # A preview must not outlive Home Assistant, and an unloaded entry must not keep listening.
+    assert hass.bus.async_listen_once.call_args.args[0] == "homeassistant_stop"
     assert await integration.async_unload_entry(hass, entry)
+    forget.assert_called_once()
     assert first._stopping and not first._unsubscribers and first._monitor is None
     assert await integration.async_setup_entry(hass, entry)
     assert entry.runtime_data.device.client is not first
@@ -846,6 +941,28 @@ async def test_native_controls_use_rgbw_channels_and_native_schedule_packets(bro
 
 
 @pytest.mark.asyncio
+async def test_native_manual_preset_saves_and_recalls_over_mqtt(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    saved_mix = {"channel_1": 11, "channel_2": 22, "channel_3": 33, "channel_4": 44}
+    d.configure_manual_settings(None, AsyncMock(), AsyncMock())
+    broker.state[protocol.WIFI_MANUAL_KEY] = 0
+    try:
+        assert await d.async_set_channels(saved_mix)
+        assert await d.async_save_manual_preset(2)
+        assert await d.async_set_channels(dict.fromkeys(saved_mix, 90))
+        broker.async_publish.reset_mock()
+        assert await d.async_recall_manual_preset(2)
+        expected = protocol.wifi_all_zone_packet(list(saved_mix.values())).hex()
+        assert any(expected in c.args[2] for c in broker.async_publish.await_args_list)
+        assert [d.values[c] for c in saved_mix] == list(saved_mix.values())
+    finally:
+        await d.client.stop()
+
+
 @pytest.mark.asyncio
 async def test_native_clock_syncs_each_connection_and_after_offset_change(broker):
     d = MqttDevice(
@@ -879,6 +996,41 @@ async def test_native_clock_syncs_each_connection_and_after_offset_change(broker
         assert await writes() == (clock_then_offset, [60])
         d.client._broker_status(False)
         assert await writes() == (clock_then_offset, [60])
+
+        # A light that names the offset key only in the first reply of a connection.
+        d.client._broker_status(False)
+        answer = broker.async_publish.side_effect
+
+        async def once(hass, topic, payload, **kwargs):
+            await answer(hass, topic, payload, **kwargs)
+            if "type:property_get" in payload:
+                broker.state.pop(protocol.WIFI_TZ_OFFSET_KEY, None)
+
+        broker.async_publish.side_effect = once
+        assert await writes() == (clock_then_offset, [60])
+
+        # A light that splits its reply, with the offset key in the last map.
+        d.client._broker_status(False)
+        broker.state[protocol.WIFI_TZ_OFFSET_KEY] = 0
+
+        async def split(hass, topic, payload, **kwargs):
+            if "type:property_set" in payload:
+                return await answer(hass, topic, payload, **kwargs)
+            offset = {protocol.WIFI_TZ_OFFSET_KEY: broker.state[protocol.WIFI_TZ_OFFSET_KEY]}
+            d.client._message(SimpleNamespace(payload=report(STATE), retain=False))
+            later = SimpleNamespace(payload=report(offset), retain=False)
+            asyncio.get_running_loop().call_later(0.05, d.client._message, later)
+
+        broker.async_publish.side_effect = split
+        hours = 3
+        assert await writes() == ([[protocol.WIFI_CLOCK_MS_KEY]], [])
+        await asyncio.sleep(0.07)
+        await d._clock_resync_task
+        assert broker.state[protocol.WIFI_TZ_OFFSET_KEY] == 180
+        # Answered once; the next report of the key is left alone.
+        assert await writes() == ([], [])
+        await asyncio.sleep(0.07)
+        assert await writes() == ([], [])
     finally:
         await d.client.stop()
 
@@ -970,50 +1122,62 @@ async def test_provisioning_does_not_accept_old_broker_notification(monkeypatch)
         )
 
 
-@pytest.mark.asyncio
-async def test_a_read_does_not_join_reports_from_two_broker_connections(broker):
-    c = client()
-    await c.start()
-    part = {protocol.WIFI_MODE_KEY: STATE[protocol.WIFI_MODE_KEY]}
-    rest = {key: value for key, value in STATE.items() if key not in part}
-    reported = {}
-    c.update_callback = lambda packet: reported.update(protocol.decode_cbor_map(packet)) or True
-
-    async def publish(*_, **__):
-        c._message(SimpleNamespace(payload=report(part), retain=False))
-        c._broker_status(False)
-        c._broker_status(True)  # back before the read looks again; the mode above is from the lost connection
-        c._message(SimpleNamespace(payload=report(rest), retain=False))
-
-    broker.async_publish.side_effect = publish
-    assert not await c.request_state(state_validator=lambda _state: set(reported) == set(STATE))
-    assert not c._online and "disconnected" in c.last_error
-    broker.async_publish.side_effect = lambda *_, **__: c._message(SimpleNamespace(payload=report(STATE), retain=False))
-    assert await c.request_state()
-    await c.stop()
+@pytest.mark.parametrize("state", [{119: 1439}, {123: bytes((0x80, 20, 0, 20, 30, 1))}])
+def test_preview_and_timed_effect_keys_may_be_published(state):
+    assert _valid_property_set(protocol.cbor_map(state))
 
 
 @pytest.mark.asyncio
-async def test_schedule_split_over_single_field_maps_is_read(broker):
+async def test_stop_preview_reaches_the_light_after_a_missed_reply(broker):
     d = MqttDevice(
         "Tank",
         hass=MagicMock(async_create_background_task=create_background_task),
         config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
     )
-    fields = {103: 1, 114: [360, 390], 115: [1200, 1230], 116: 0xFFFF, 117: b"\1\2\3\4", 118: bytes(4)}
-
-    async def split(*args, **kwargs):
-        for key, value in fields.items():
-            d.client._message(SimpleNamespace(payload=report({key: value}), retain=False))
-
+    broker.state.update({103: 1, 119: 0})
+    answer = broker.async_publish.side_effect
     try:
-        await d.client.start()
-        d.client._online = True
-        broker.async_publish.side_effect = split
-        assert await d.async_refresh_state(schedule="native_auto_schedule")
-        assert d.values["native_auto_schedule"]["day_levels"] == [1, 2, 3, 4]
-        # Nothing the integration understands is still not an answer.
-        fields = {200: 1}
+        await d.async_start_preview()
+        broker.async_publish.side_effect = None
         assert not await d.client.request_state()
+        assert not d.connected and d.preview_running
+        # Unreachable: the stop is reported as failed and stays due.
+        assert not await d.async_stop_preview()
+        assert not d.preview_running
+        broker.async_publish.side_effect = answer
+        assert await d.async_stop_preview()
+        assert broker.state[119] == 1439
+        # Clock synchronization after reconnect can publish independently.
+        # Verify specifically that a repeated Stop sends no new preview packet.
+        del broker.state[119]
+        assert await d.async_stop_preview()
+        assert 119 not in broker.state
+    finally:
+        await d.client.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect", [1, None])
+async def test_native_preset_is_not_saved_from_an_effect_that_is_reported_late(broker, effect):
+    persist = AsyncMock()
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    d.configure_manual_settings(None, AsyncMock(), persist)
+
+    async def split(hass, topic, payload, **kwargs):
+        if "type:property_get" in payload:
+            d.client._message(SimpleNamespace(payload=report(STATE), retain=False))
+            if effect is not None:
+                later = SimpleNamespace(payload=report({protocol.WIFI_MANUAL_KEY: effect}), retain=False)
+                asyncio.get_running_loop().call_later(0.01, d.client._message, later)
+
+    broker.async_publish.side_effect = split
+    try:
+        assert not await d.async_save_manual_preset(2)
+        persist.assert_not_awaited()
+        assert not d.manual_preset_available(2)
     finally:
         await d.client.stop()
