@@ -74,11 +74,6 @@ def has_facebd_advertisement(advertisement: AdvertisementData | None) -> bool:
     return any(uuid.startswith("facebd") for uuid in _advertised_protocol_keys(advertisement))
 
 
-def advertised_product_id(advertisement: AdvertisementData) -> int | None:
-    """Decode only the established product-ID fields, never arbitrary payload bytes."""
-    return product_id_from_manufacturer_data(advertisement.manufacturer_data)
-
-
 def has_mesh_advertisement(advertisement: AdvertisementData | None) -> bool:
     """Return whether the advertisement exposes the mesh fff0 service."""
     if advertisement is None:

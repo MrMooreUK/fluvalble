@@ -580,6 +580,8 @@ class _PreviewLamp:
         return True
 
     async def request_state(self, *, state_validator=None, before_read=None):
+        if before_read is not None:
+            before_read()
         self.device._control_readback_revision["mode"] += 1
         self.device._record_native_schedule_readback(
             protocol_name="classic",
@@ -794,6 +796,10 @@ class _StoringLamp(_PreviewLamp):
     profile = "fake"
     last_expected_state = last_confirmed_state = last_verification_mismatches = {}
 
+    @property
+    def observed_state(self):
+        return dict(self.state)
+
     def __init__(self, device, transport, *, mode=1, firmware=10):
         super().__init__(device)
         self.count = len(device.numbers())
@@ -851,6 +857,8 @@ class _StoringLamp(_PreviewLamp):
         return True
 
     async def request_state(self, *, state_validator=None, before_read=None):
+        if before_read is not None:
+            before_read()
         if self.classic:
             manual = bytes((1, 0)) + bytes(6 * self.count)
             body = {0: manual, 1: self.auto + self.effect, 2: self.pro + self.effect}[self.mode]
