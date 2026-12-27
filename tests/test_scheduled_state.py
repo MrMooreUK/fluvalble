@@ -390,7 +390,7 @@ async def test_reported_control_state_wins_over_requested_state(transport, field
 
     device._async_send_packet = AsyncMock(side_effect=send)
     if field == "mode":
-        assert await device.async_select_option(field, "professional") is send_ok
+        assert await device.async_select_option(field, "professional") is (send_ok and transport != "classic")
     else:
         assert await device.async_set_switch(field, True) is send_ok
     assert device.values["mode"] == "manual"

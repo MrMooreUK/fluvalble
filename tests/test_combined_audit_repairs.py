@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.fluvalble import FluvalRuntimeData
 from custom_components.fluvalble.core import protocol
@@ -18,6 +19,83 @@ from tests.test_device import _old_manual_status
 from tests.test_client import _make_client
 
 ROUTES = [("classic", 328), ("facebd", 532), ("spp", 545)]
+
+
+@pytest.mark.asyncio
+async def test_classic_mode_retry_failure_is_reported():
+    d = make_device(307, "classic")
+    d.values["mode"] = "manual"
+
+    async def read(*args, **kwargs):
+        report(d, "classic", [20] * 5, mode=0)
+        return True
+
+    d._async_read_schedule_projection = read
+    d._async_send_packet = AsyncMock(side_effect=[True, False])
+    assert not await d.async_select_option("mode", "automatic")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_modes,expected,sends", [([0, 1], True, 2), ([0, 0], False, 2), ([2], False, 1)])
+async def test_classic_mode_retry_is_bounded_and_does_not_replace_a_new_mode(reported_modes, expected, sends):
+    d = make_device(307, "classic")
+    d.values["mode"] = "manual"
+    modes = iter(reported_modes)
+
+    async def read(*args, **kwargs):
+        # The transport decoder's mode callback; schedule shapes are covered
+        # independently by the protocol tests.
+        d.values["mode"] = ("manual", "automatic", "professional")[next(modes)]
+        d._control_readback_revision["mode"] += 1
+
+    d._async_read_schedule_projection = read
+    d._async_send_packet = AsyncMock(return_value=True)
+    assert await d.async_select_option("mode", "automatic") is expected
+    assert d._async_send_packet.await_count == sends
+
+
+@pytest.mark.asyncio
+async def test_state_refresh_does_not_supersede_a_transition():
+    d = make_device(328, "classic")
+    # Exercise the real public wrapper, without connecting to hardware.
+    d.async_refresh_state = type(d).async_refresh_state.__get__(d)
+    d._async_refresh_state = AsyncMock(return_value=True)
+    generation = d._command_generation
+    assert await d.async_refresh_state()
+    assert d._command_generation == generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("unreadable"), HomeAssistantError("unreadable")])
+async def test_unreadable_manual_storage_does_not_allow_overwrite(error):
+    from custom_components.fluvalble import manual_settings
+
+    store = SimpleNamespace(async_load=AsyncMock(side_effect=error))
+    with patch.object(manual_settings, "_store", return_value=store):
+        attach = await manual_settings.async_manual_settings_storage(None, None)
+    d = make_device(328, "classic")
+    attach(d)
+    assert d._manual_settings_save is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport,product",
+    [("classic" if p.manual_preset_count else "facebd" if pid == 532 else "spp", pid) for pid, p in PRODUCTS.items()],
+)
+async def test_unanswered_level_confirmation_reads_at_most_once(transport, product):
+    d = make_device(product, transport)
+    report(d, transport, [20] * len(d.numbers()))
+    d.configure_manual_settings(None, AsyncMock())
+
+    async def send(packet):
+        report(d, transport, [20] * len(d.numbers()))
+        return True
+
+    d._async_send_packet = AsyncMock(side_effect=send)
+    d.async_refresh_state = AsyncMock(return_value=False)
+    await d.async_set_channels(dict.fromkeys(d.numbers(), 60), force=True)
+    assert d.async_refresh_state.await_count <= 1
 
 
 def _classic_power_fixture(product):

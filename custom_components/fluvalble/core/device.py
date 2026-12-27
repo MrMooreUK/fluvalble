@@ -2021,6 +2021,7 @@ class Device:
             _LOGGER.warning("Cannot set Fluval mode before BLE device is available")
             return False
 
+        previous_mode = self.values.get(attr)
         readback_revision = self._control_readback_revision[attr]
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_mode_packet(MODE_TO_CODE[option]))
@@ -2042,6 +2043,23 @@ class Device:
                 self.values["native_effect_schedule"] = []
                 self.diagnostics["native_schedule_protocol"] = "classic"
                 await self._async_read_schedule_projection("classic")
+                if (
+                    previous_mode != option
+                    and self.values.get(attr) == previous_mode
+                    and self._control_readback_revision[attr] > readback_revision
+                ):
+                    # One retry only when fresh readback confirms the old mode.
+                    readback_revision = self._control_readback_revision[attr]
+                    ok = await self._async_send_packet(protocol.old_mode_packet(MODE_TO_CODE[option]))
+                    if ok:
+                        if self._control_readback_revision[attr] == readback_revision:
+                            self.values[attr] = option
+                        await self._async_read_schedule_projection("classic")
+                        ok = self.values.get(attr) == option
+                    if not ok:
+                        self._set_diagnostic_error("mode_unconfirmed", "The fixture did not confirm the selected mode")
+                if self.values.get(attr) != option:
+                    ok = False
             else:
                 for handler in self.updates_component:
                     handler()
@@ -2300,7 +2318,6 @@ class Device:
         expected = {key: value for key, value in decoded.items() if key in supported_keys}
         return expected or None
 
-    @serialized_device_command
     async def async_refresh_state(self, *, schedule: str | None = None, manual: bool = False) -> bool:
         """Resolve the controller and request its current state."""
         async with self.command_transaction(supersede_transition=False):

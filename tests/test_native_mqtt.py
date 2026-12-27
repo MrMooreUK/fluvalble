@@ -968,3 +968,52 @@ async def test_provisioning_does_not_accept_old_broker_notification(monkeypatch)
             ),
             0.1,
         )
+
+
+@pytest.mark.asyncio
+async def test_a_read_does_not_join_reports_from_two_broker_connections(broker):
+    c = client()
+    await c.start()
+    part = {protocol.WIFI_MODE_KEY: STATE[protocol.WIFI_MODE_KEY]}
+    rest = {key: value for key, value in STATE.items() if key not in part}
+    reported = {}
+    c.update_callback = lambda packet: reported.update(protocol.decode_cbor_map(packet)) or True
+
+    async def publish(*_, **__):
+        c._message(SimpleNamespace(payload=report(part), retain=False))
+        c._broker_status(False)
+        c._broker_status(True)  # back before the read looks again; the mode above is from the lost connection
+        c._message(SimpleNamespace(payload=report(rest), retain=False))
+
+    broker.async_publish.side_effect = publish
+    assert not await c.request_state(state_validator=lambda _state: set(reported) == set(STATE))
+    assert not c._online and "disconnected" in c.last_error
+    broker.async_publish.side_effect = lambda *_, **__: c._message(SimpleNamespace(payload=report(STATE), retain=False))
+    assert await c.request_state()
+    await c.stop()
+
+
+@pytest.mark.asyncio
+async def test_schedule_split_over_single_field_maps_is_read(broker):
+    d = MqttDevice(
+        "Tank",
+        hass=MagicMock(async_create_background_task=create_background_task),
+        config_data={"mac": BLE_MAC, "wifi_mac": WIFI_MAC},
+    )
+    fields = {103: 1, 114: [360, 390], 115: [1200, 1230], 116: 0xFFFF, 117: b"\1\2\3\4", 118: bytes(4)}
+
+    async def split(*args, **kwargs):
+        for key, value in fields.items():
+            d.client._message(SimpleNamespace(payload=report({key: value}), retain=False))
+
+    try:
+        await d.client.start()
+        d.client._online = True
+        broker.async_publish.side_effect = split
+        assert await d.async_refresh_state(schedule="native_auto_schedule")
+        assert d.values["native_auto_schedule"]["day_levels"] == [1, 2, 3, 4]
+        # Nothing the integration understands is still not an answer.
+        fields = {200: 1}
+        assert not await d.client.request_state()
+    finally:
+        await d.client.stop()

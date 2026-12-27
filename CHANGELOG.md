@@ -11,6 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Read timed-weather weekdays Sunday first, matching FluvalConnect.
 - Synchronize MQTT fixture clocks after reconnect and live UTC-offset changes.
+- Preserve disabled classic night-shutoff blocks, accept whole SPP effect
+  records, accumulate split MQTT state without crossing broker disconnects,
+  and protect Manual storage when loading fails.
+- Keep background reads from cancelling fades and report failed classic mode
+  retries accurately. Retain the existing single-read confirmation path and
+  read timeout; the fork's duplicate recovery reads are not imported.
+
+These interoperability repairs adapt work by [SiavZ](https://github.com/SiavZ)
+from [fluvalble](https://github.com/SiavZ/fluvalble), including commits
+`94ea691`, `3619885`, `ae941c6`, `7a58574`, and the split-MQTT and storage
+repairs in `4d74a1b`, under Apache-2.0. The card redesign and new preview,
+preset, and whole-schedule features are not included.
 
 ## [0.0.19] - 2026-12-23
 
