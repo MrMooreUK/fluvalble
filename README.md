@@ -39,6 +39,13 @@ Fluval BLE turns compatible Fluval aquarium lights into first-class Home Assista
 
 Entities are created per device around one native colour light, with exact physical-channel sliders, mode, and connection status alongside it. Everything updates from the device when it sends state, so the UI stays in sync.
 
+On current FACEBD and SPP controllers, the channel sliders show the fixture's
+Manual bank, not live Auto/Pro schedule output. In scheduled modes these values
+are marked `stored_manual`; the light does not display them as live brightness
+or colour. Its power switch and mode come from the individual fixture, not the
+FluvalConnect group's selected mode. Returning to Manual restores the normal
+brightness and colour display without rewriting the saved channels.
+
 While a fixture's identity is unresolved, a provisional channel layout does not
 delete existing channel entities or their customizations. A channel outside that
 layout is unavailable until it is reported again. Obsolete channel records are

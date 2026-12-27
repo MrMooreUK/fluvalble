@@ -136,6 +136,9 @@ class FluvalChannelNumber(FluvalEntity, NumberEntity):
         self._attr_native_max_value = attribute.get("max")
         self._attr_native_step = attribute.get("step")
         self._attr_native_value = attribute.get("value")
+        self._attr_extra_state_attributes = {
+            "channel_values_source": "stored_manual" if self.device.manual_channels_are_stored() else "fixture",
+        }
 
         if self.hass:
             self._async_write_ha_state()

@@ -105,6 +105,23 @@ class FluvalLight(FluvalEntity, LightEntity):
             return
         self._attr_extra_state_attributes = None
 
+        if self.device.manual_channels_are_stored():
+            # FACEBD/SPP report a Manual bank independently of Auto/Pro ramps.
+            # Do not expose it as live scheduled brightness or RGB.
+            self._attr_extra_state_attributes = {
+                "state_source": "fixture_power_switch",
+                "channel_values_source": "stored_manual",
+                "mode_source": "fixture",
+            }
+            self._attr_color_mode = ColorMode.BRIGHTNESS if self.device.light_mode() == "brightness" else ColorMode.RGB
+            self._attr_brightness = None
+            self._attr_rgb_color = None
+            self._attr_rgbw_color = None
+            self._attr_effect = EFFECT_NONE if self._attr_effect_list else None
+            if self.hass:
+                self._async_write_ha_state()
+            return
+
         if self.device.values.get("effect"):
             # Fluval effects do not expose adjustable colour or brightness.
             # HA explicitly permits this more restrictive mode while an

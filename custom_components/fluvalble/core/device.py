@@ -33,6 +33,7 @@ from .color import channel_percentages_to_rgb, rgb_to_channel_percentages
 from .discovery import (
     CONF_MODEL,
     CONF_PRODUCT_ID,
+    advertised_product_id,
     detect_model,
 )
 from .effects import (
@@ -44,7 +45,7 @@ from .effects import (
     four_effect_name,
 )
 from . import protocol
-from .products import product_from_id, product_id_from_manufacturer_data
+from .products import product_from_id
 from .scheduled_state import interpolate_levels, weather_may_be_active
 
 if TYPE_CHECKING:
@@ -165,7 +166,7 @@ class Device:
             else None
         )
         if self.product_id is None and advertisement is not None:
-            self.product_id = product_id_from_manufacturer_data(advertisement.manufacturer_data)
+            self.product_id = advertised_product_id(advertisement)
         product = product_from_id(self.product_id)
         self.model = (
             (product.model if product is not None else None)
@@ -474,7 +475,7 @@ class Device:
             self._schedule_reachability_refresh()
         self.conn_info["service_uuids"] = list(advertisement.service_uuids)
         self.conn_info["service_data"] = {key: bytes(value).hex() for key, value in advertisement.service_data.items()}
-        product_id = product_id_from_manufacturer_data(advertisement.manufacturer_data)
+        product_id = advertised_product_id(advertisement)
         if product_id is not None:
             self.product_id = product_id
             self.conn_info["product_id"] = product_id
@@ -683,6 +684,12 @@ class Device:
             and not self._uses_wifi_protocol()
             and not self._uses_spp_protocol()
             and self.values.get("mode") in ("automatic", "professional")
+        )
+
+    def manual_channels_are_stored(self) -> bool:
+        """Whether current-controller channels describe a separate Manual bank."""
+        return self.values.get("mode") in ("automatic", "professional") and (
+            self._uses_wifi_protocol() or self._uses_spp_protocol()
         )
 
     def expected_scheduled_on(self, now: datetime | None = None) -> bool | None:
