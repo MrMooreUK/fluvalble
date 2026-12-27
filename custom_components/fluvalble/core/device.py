@@ -252,7 +252,6 @@ class Device:
         self._clock_sync_offset: timedelta | None = None
         self._clock_sent_offset: timedelta | None = None
         self._clock_resync_task: asyncio.Task[None] | None = None
-        self._clock_sent_offset: timedelta | None = None
         # The app answers the light's offset key with the timezone: seen on this connection, or still to come.
         self._offset_reported = False
         self._offset_awaited = False
