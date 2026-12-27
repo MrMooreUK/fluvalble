@@ -53,4 +53,27 @@ the rear fixture reports Manual while the app shows Professional for the
 group. This patch does not claim to resolve that firmware/group discrepancy
 or to provide live scheduled-output telemetry. It fixes identification's
 missing Wi-Fi layout and the misleading channel presentation without
-guessing either value or adding Bluetooth traffic.
+guessing either value. Those presentation changes add no Bluetooth traffic;
+the separate optional refresh described below performs periodic state reads.
+
+## Idle mode refresh
+
+The optional background refresh checks the individual fixture's reported mode
+after idle disconnects. It uses the existing native state read and normal
+connection initialization, not the app's group mode or schedule interpolation.
+It makes no mode, power, channel or schedule writes; normal clock synchronization
+can occur when opening a session. The keep-alive interval remains independent.
+
+Polls skip active commands and entire fades, including pauses between fade
+steps. A foreground command cancels a poll; an interrupted read is disconnected
+before handing the session back, rather than allowing its late response to race
+the command. No extra state read is added to the foreground command path.
+Backend disconnect cleanup can still take time; priority does not imply zero
+physical Bluetooth contention. Successful startup state readback is reused,
+and polling-only connections are released immediately afterward.
+
+The default refresh interval is 60 seconds, configurable to 30–3600 seconds or
+0 to disable. Initial polls are staggered per address. Failed attempts back off
+to at most 15 minutes (or the configured interval if longer). Failures keep the
+last reported mode and timestamp, and do not erase foreground command errors.
+The poller is entry-owned and is cancelled and awaited during unload.

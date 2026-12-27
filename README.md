@@ -220,7 +220,17 @@ is open. Lower values can improve link responsiveness at the cost of more BLE
 traffic; it does not extend the active connection window.
 
 Configure shows the detected model or product ID. The channel layout is selected
-automatically. For manual Bluetooth setup, Home Assistant must first hear a
+automatically. **Background state refresh** is separate from keep-alive: it reads
+the fixture's reported mode every 60 seconds by default, even after an idle
+disconnect. Set it to `0` to disable, or `30`–`3600` seconds. Each fixture has its
+own staggered timer; failures back off. Busy fixtures and running fades are
+skipped, and foreground controls preempt an in-progress refresh. A connection
+opened only for polling is released afterward; an existing warm connection is
+preserved after a successful read. No extra read is added to normal controls.
+Normal connection initialization, including clock synchronization, still applies.
+Reported mode time and refresh status are included in downloadable diagnostics.
+
+For manual Bluetooth setup, Home Assistant must first hear a
 recognized Fluval advertisement from the address you enter.
 
 The optional **Restore previous mode after channels reach zero** setting keeps

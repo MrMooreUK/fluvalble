@@ -37,9 +37,11 @@ from .core import (
     CONNECTION_IDLE,
     CONNECTION_PERSISTENT,
     CONF_PING_INTERVAL,
+    CONF_STATE_REFRESH_INTERVAL,
     CONF_RESTORE_PREVIOUS_MODE,
     DEFAULT_ACTIVE_TIME,
     DEFAULT_PING_INTERVAL,
+    DEFAULT_STATE_REFRESH_INTERVAL,
     DEFAULT_RESTORE_PREVIOUS_MODE,
     DOMAIN,
 )
@@ -78,8 +80,18 @@ def validate_active_time(value: Any) -> int:
     raise vol.Invalid("Active connection window must be between 30 and 600 seconds")
 
 
+def validate_state_refresh_interval(value: Any) -> int:
+    """Allow polling to be disabled, or a bounded non-aggressive interval."""
+    if type(value) is not int or (value != 0 and not 30 <= value <= 3600):
+        raise vol.Invalid("State refresh interval must be 0 or 30–3600 seconds")
+    return value
+
+
 OPTIONS_SCHEMA = vol.Schema(
     {
+        vol.Optional(CONF_STATE_REFRESH_INTERVAL, default=DEFAULT_STATE_REFRESH_INTERVAL): vol.All(
+            int, validate_state_refresh_interval
+        ),
         vol.Optional(CONF_PING_INTERVAL, default=DEFAULT_PING_INTERVAL): vol.All(
             int,
             vol.Range(min=5, max=60),
