@@ -225,7 +225,7 @@ Configure shows the detected model or product ID. The channel layout is selected
 automatically. **Background state refresh** is separate from keep-alive: it reads
 the fixture's reported mode every 60 seconds by default, even after an idle
 disconnect. Set it to `0` to disable, or `30`–`3600` seconds. Each fixture has its
-own staggered timer; failures back off. Busy fixtures and running fades are
+own staggered timer; failures back off. Busy fixtures, running fades and previews are
 skipped. When a control arrives, an in-progress warm read has up to 0.75 seconds
 to finish and hand over its connection; a cold connection attempt is cancelled.
 An interrupted or failed read is safely disconnected before control continues.
