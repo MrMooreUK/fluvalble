@@ -28,7 +28,7 @@ from . import (
     LAMP_PROFILE_PLANT,
     LAMP_PROFILE_PLANT_PRO,
 )
-from .client import Client
+from .client import Client, STATE_NOTIFY_TIMEOUT
 from .color import channel_percentages_to_rgb, rgb_to_channel_percentages
 from .discovery import (
     CONF_MODEL,
@@ -109,6 +109,8 @@ BLE_LOOKUP_RETRIES = 3
 PREVIEW_STEP_SECONDS = 2
 TRANSITION_STEP_SECONDS = 30
 PREVIOUS_MODE_RESTORE_DELAY = 3
+BACKGROUND_REFRESH_TIMEOUT = 10
+BACKGROUND_REFRESH_HANDOFF_TIMEOUT = STATE_NOTIFY_TIMEOUT
 DAY_MINUTES = 24 * 60
 # FluvalConnect's preview: position = int(tick * 3.33), one tick per 100 ms.
 PREVIEW_MINUTES_PER_SECOND = 33.3
@@ -260,6 +262,10 @@ class Device:
         self._command_transaction_owner: asyncio.Task[Any] | None = None
         self._command_transaction_depth = 0
         self._command_generation = 0
+        self._background_refresh_task: asyncio.Task[bool | None] | None = None
+        self._background_refresh_warm = False
+        self._last_mode_report: float | None = None
+        self._transition_tasks: set[asyncio.Task[Any]] = set()
         # Preserve the exact colour HA requested while the decoded physical
         # channels still match it.  Plant RGB conversion is intentionally
         # lossy, so reconstructing RGB from those five channels would otherwise
@@ -318,6 +324,22 @@ class Device:
 
         self._queued_transactions += 1
         try:
+            background = self._background_refresh_task
+            if background is not None and background is not task and not background.done():
+                # Let an in-progress warm read finish briefly and hand over
+                # its link. This grace applies only when controls arrive; it
+                # must not shorten ordinary background/proxy read timeouts.
+                if self._background_refresh_warm and not background.cancelling():
+                    await asyncio.wait({background}, timeout=BACKGROUND_REFRESH_HANDOFF_TIMEOUT)
+                if not background.done() and not background.cancelling():
+                    background.cancel()
+                try:
+                    await asyncio.shield(background)
+                except asyncio.CancelledError:
+                    if task is not None and task.cancelling():
+                        raise
+                except Exception as err:
+                    _LOGGER.debug("Background refresh cleanup failed: %s", type(err).__name__)
             await self._command_transaction_lock.acquire()
         except asyncio.CancelledError:
             if self._queued_transactions == 1 and not self._command_transaction_lock.locked():
@@ -338,7 +360,7 @@ class Device:
             yield
         finally:
             try:
-                if not self._queued_transactions:
+                if not self._queued_transactions and task is not self._background_refresh_task:
                     await self._disconnect_after_use()
             finally:
                 self._command_transaction_depth = 0
@@ -876,6 +898,12 @@ class Device:
             and not self._uses_wifi_protocol()
             and not self._uses_spp_protocol()
             and self.values.get("mode") in ("automatic", "professional")
+        )
+
+    def manual_channels_are_stored(self) -> bool:
+        """Whether current-controller channels describe a separate Manual bank."""
+        return self.values.get("mode") in ("automatic", "professional") and (
+            self._uses_wifi_protocol() or self._uses_spp_protocol()
         )
 
     def expected_scheduled_on(self, now: datetime | None = None) -> bool | None:
@@ -1528,6 +1556,31 @@ class Device:
         return False
 
     async def async_set_channels(
+        self,
+        values: dict[str, int],
+        *,
+        transition: int = 0,
+        step_seconds: int = TRANSITION_STEP_SECONDS,
+        force: bool = False,
+        restore_mode_on_zero: bool = False,
+    ) -> bool:
+        """Keep background reads out of an entire ramp, including its sleeps."""
+        task = asyncio.current_task()
+        if transition > 0 and task is not None:
+            self._transition_tasks.add(task)
+        try:
+            return await self._async_set_channels(
+                values,
+                transition=transition,
+                step_seconds=step_seconds,
+                force=force,
+                restore_mode_on_zero=restore_mode_on_zero,
+            )
+        finally:
+            if task is not None:
+                self._transition_tasks.discard(task)
+
+    async def _async_set_channels(
         self,
         values: dict[str, int],
         *,
@@ -2822,6 +2875,128 @@ class Device:
         async with self.command_transaction(supersede_transition=False, stop_preview=False):
             return await self._async_refresh_state(schedule, modes, manual, effect)
 
+    async def async_background_refresh_loop(self, interval: int) -> None:
+        """Poll independently of keep-alive, with jitter and failure backoff."""
+        delay = interval + sum(map(ord, self.address)) % 10
+        while True:
+            await asyncio.sleep(delay)
+            result = await self.async_background_refresh(max_age=interval)
+            delay = min(max(interval, delay * 2), max(interval, 900)) if result is False else interval
+
+    async def async_background_refresh(self, *, max_age: float = 60) -> bool | None:
+        """Try one low-priority read; None means no radio work was attempted."""
+        if (
+            self.conn_info.get("transport") == "local_mqtt"
+            or self.client is None
+            or self._command_transaction_lock.locked()
+            or self._queued_transactions
+            or self._transition_tasks
+            or self.preview_running
+            or self._preview_stop_owed
+            or self._background_refresh_task is not None
+            or (not self.connected and self._bluetooth_presence() is False)
+            or (self._last_mode_report is not None and monotonic() - self._last_mode_report < max_age)
+        ):
+            return None
+        # Do not compete with startup or an existing reconnect attempt.
+        startup = getattr(self.client, "connect_task", None)
+        if startup is not None and not startup.done():
+            return None
+        for name in ("_command_lock", "_initialization_lock", "_connection_lock"):
+            lock = getattr(self.client, name, None)
+            if lock is not None and lock.locked():
+                return None
+        self._background_refresh_warm = self.connected
+        task = asyncio.create_task(self._async_background_refresh())
+        self._background_refresh_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if caller is not None and caller.cancelling():
+                raise
+            return None  # A foreground command preempted this read.
+        except Exception as err:
+            _LOGGER.debug("Background Fluval refresh cleanup failed: %s", type(err).__name__)
+            return False
+        finally:
+            if self._background_refresh_task is task:
+                self._background_refresh_task = None
+                self._background_refresh_warm = False
+
+    async def _async_background_refresh(self) -> bool | None:
+        """Use existing native reads without changing mode, power or channels."""
+        # Foreground work can arrive after the poll task is created but before
+        # it runs. Yield without making it wait for a read that hasn't started.
+        if (
+            self._queued_transactions
+            or self._command_transaction_lock.locked()
+            or self._transition_tasks
+            or self.preview_running
+            or self._preview_stop_owed
+        ):
+            return None
+        async with self.command_transaction(supersede_transition=False, stop_preview=False):
+            client = self.client
+            if client is None:
+                return False
+            was_connected = self.connected
+            self._background_refresh_warm = was_connected
+            complete = False
+            try:
+                self.diagnostics["mode_refresh_attempted_at"] = datetime.now(UTC).isoformat()
+                revision = self._control_readback_revision["mode"]
+                async with asyncio.timeout(BACKGROUND_REFRESH_TIMEOUT):
+                    if not await client.ensure_connected():
+                        return False
+                    # Reconnection already reads state. Do not immediately
+                    # repeat that read or add work to the foreground path.
+                    if self._control_readback_revision["mode"] == revision:
+
+                        def mark() -> None:
+                            nonlocal revision
+                            revision = self._control_readback_revision["mode"]
+
+                        await client.request_state(
+                            state_validator=lambda _state: self._control_readback_revision["mode"] > revision,
+                            before_read=mark,
+                        )
+                    complete = self._control_readback_revision["mode"] > revision
+                return complete
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                _LOGGER.debug("Background Fluval refresh failed: %s", type(err).__name__)
+                return False
+            finally:
+                self.diagnostics["mode_refresh_status"] = "updated" if complete else "not_updated"
+                # A successful read may hand the link directly to queued work.
+                # Persistent policy also retains newly established sessions;
+                # idle policy retains only a previously warm session. After-use
+                # and polling-only idle sessions are otherwise released.
+                keep_link = complete and (
+                    self._queued_transactions > 0 or self._active_time == 0 or (was_connected and self._active_time > 0)
+                )
+                if not keep_link:
+                    cleanup = asyncio.create_task(client.disconnect())
+                    cancelled = False
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            # More than one caller can cancel during unload or
+                            # command handoff. Never release the transaction
+                            # while the protected disconnect is still running.
+                            cancelled = True
+                    cleanup.result()
+                    if cancelled:
+                        raise asyncio.CancelledError
+
+    def _record_mode_report(self) -> None:
+        """Timestamp an actual mode report, never a command or advertisement."""
+        self._last_mode_report = monotonic()
+        self.diagnostics["mode_reported_at"] = datetime.now(UTC).isoformat()
+
     async def _async_refresh_state(
         self, schedule: str | None, modes: tuple[str, ...], manual: bool, effect: bool
     ) -> bool:
@@ -3172,6 +3347,7 @@ class Device:
             static_mix = self._channel_snapshot()
         self.values["mode"] = self._classic_reported_mode = MODES[mode]
         self._control_readback_revision["mode"] += 1
+        self._record_mode_report()
         self.diagnostics["native_schedule_protocol"] = "classic"
         # A classic packet describes just one mode. Keep its schedule and
         # effect windows together; inactive-mode forecasts are not reusable.
@@ -3255,6 +3431,7 @@ class Device:
             if not isinstance(mode, bool) and isinstance(mode, int) and 0 <= mode < len(MODES):
                 self.values["mode"] = MODES[mode]
                 self._control_readback_revision["mode"] += 1
+                self._record_mode_report()
                 updated = True
 
         if protocol.WIFI_SWITCH_KEY in data and isinstance(data[protocol.WIFI_SWITCH_KEY], bool):
@@ -3346,6 +3523,7 @@ class Device:
             if not isinstance(mode, bool) and isinstance(mode, int) and 0 <= mode < len(MODES):
                 self.values["mode"] = MODES[mode]
                 self._control_readback_revision["mode"] += 1
+                self._record_mode_report()
                 updated = True
 
         if protocol.SPP_SWITCH_KEY in data and isinstance(data[protocol.SPP_SWITCH_KEY], bool):

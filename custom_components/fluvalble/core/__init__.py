@@ -5,6 +5,8 @@ CONFIG_ENTRY_VERSION = 2
 
 # Options flow keys / defaults
 CONF_PING_INTERVAL = "ping_interval"
+CONF_STATE_REFRESH_INTERVAL = "state_refresh_interval"
+DEFAULT_STATE_REFRESH_INTERVAL = 60
 CONF_ACTIVE_TIME = "active_time"
 CONF_CONNECTION_MODE = "connection_mode"
 CONNECTION_IDLE = "idle"

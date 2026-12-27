@@ -39,6 +39,13 @@ Fluval BLE turns compatible Fluval aquarium lights into first-class Home Assista
 
 Entities are created per device around one native colour light, with exact physical-channel sliders, mode, and connection status alongside it. Everything updates from the device when it sends state, so the UI stays in sync.
 
+On current FACEBD and SPP controllers, the channel sliders show the fixture's
+Manual bank, not live Auto/Pro schedule output. In scheduled modes these values
+are marked `stored_manual`; the light does not display them as live brightness
+or colour. Its power switch and mode come from the individual fixture, not the
+FluvalConnect group's selected mode. Returning to Manual restores the normal
+brightness and colour display without rewriting the saved channels.
+
 While a fixture's identity is unresolved, a provisional channel layout does not
 delete existing channel entities or their customizations. A channel outside that
 layout is unavailable until it is reported again. Obsolete channel records are
@@ -215,7 +222,20 @@ is open. Lower values can improve link responsiveness at the cost of more BLE
 traffic; it does not extend the active connection window.
 
 Configure shows the detected model or product ID. The channel layout is selected
-automatically. For manual Bluetooth setup, Home Assistant must first hear a
+automatically. **Background state refresh** is separate from keep-alive: it reads
+the fixture's reported mode every 60 seconds by default, even after an idle
+disconnect. Set it to `0` to disable, or `30`–`3600` seconds. Each fixture has its
+own staggered timer; failures back off. Busy fixtures and running fades are
+skipped. When a control arrives, an in-progress warm read has up to 0.75 seconds
+to finish and hand over its connection; a cold connection attempt is cancelled.
+An interrupted or failed read is safely disconnected before control continues.
+Successful polls preserve **Keep connected** and hand links to queued controls;
+otherwise polling-only connections are released according to the selected
+connection policy. No extra read is added to normal controls.
+Normal connection initialization, including clock synchronization, still applies.
+Reported mode time and refresh status are included in downloadable diagnostics.
+
+For manual Bluetooth setup, Home Assistant must first hear a
 recognized Fluval advertisement from the address you enter.
 
 The optional **Restore previous mode after channels reach zero** setting keeps

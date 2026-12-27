@@ -193,6 +193,8 @@ def product_from_id(product_id: int | None) -> FluvalProduct | None:
 
 def product_id_from_manufacturer_data(
     manufacturer_data: dict[Any, bytes | bytearray],
+    *,
+    facebd: bool = False,
 ) -> int | None:
     """Decode an APK-known product ID from HA manufacturer data."""
     for raw_key, raw_value in manufacturer_data.items():
@@ -222,6 +224,14 @@ def product_id_from_manufacturer_data(
             product_id = int.from_bytes(value[8:10], "big")
             if product_id in PRODUCTS:
                 return product_id
+
+        # The Wi-Fi scanner reads firmware at raw offset 17 and product at
+        # 18/19, unlike the current-controller layout at 27/28. HA splits the
+        # first two manufacturer bytes into its little-endian company key.
+        # Require FACEBD and the specific Wi-Fi light ID; never scan for an ID
+        # elsewhere in a payload or identify a fixture from FACEBD alone.
+        if facebd and value and int.from_bytes(company_bytes[1:] + value[:1], "big") == 532:
+            return 532
 
     return None
 
