@@ -65,12 +65,20 @@ It makes no mode, power, channel or schedule writes; normal clock synchronizatio
 can occur when opening a session. The keep-alive interval remains independent.
 
 Polls skip active commands and entire fades, including pauses between fade
-steps. A foreground command cancels a poll; an interrupted read is disconnected
-before handing the session back, rather than allowing its late response to race
-the command. No extra state read is added to the foreground command path.
-Backend disconnect cleanup can still take time; priority does not imply zero
-physical Bluetooth contention. Successful startup state readback is reused,
-and polling-only connections are released immediately afterward.
+steps. A foreground command lets an already-running warm read drain for up to
+0.75 seconds, reusing its connection on success instead of disconnecting and
+reconnecting. This handoff grace does not shorten an uncontended background
+read's normal budget. A cold connection attempt, or a warm read that exceeds
+the grace, is cancelled. Interrupted reads are disconnected before handing
+the transaction back, so their late replies cannot race a command.
+
+Disconnect cleanup retains the transaction lock through repeated cancellations,
+and the poll remains owned until cleanup finishes. No extra state read is added
+to the foreground command path. Backend disconnect cleanup can still take time;
+priority does not imply zero physical Bluetooth contention. Successful startup
+state readback is reused. A successful poll keeps a newly connected persistent
+session and hands connections directly to queued controls; otherwise idle
+polling-only and after-use sessions are released according to connection policy.
 
 The default refresh interval is 60 seconds, configurable to 30–3600 seconds or
 0 to disable. Initial polls are staggered per address. Failed attempts back off

@@ -28,7 +28,7 @@ from . import (
     LAMP_PROFILE_PLANT,
     LAMP_PROFILE_PLANT_PRO,
 )
-from .client import Client
+from .client import Client, STATE_NOTIFY_TIMEOUT
 from .color import channel_percentages_to_rgb, rgb_to_channel_percentages
 from .discovery import (
     CONF_MODEL,
@@ -106,6 +106,7 @@ PREVIEW_STEP_SECONDS = 2
 TRANSITION_STEP_SECONDS = 30
 PREVIOUS_MODE_RESTORE_DELAY = 3
 BACKGROUND_REFRESH_TIMEOUT = 10
+BACKGROUND_REFRESH_HANDOFF_TIMEOUT = STATE_NOTIFY_TIMEOUT
 DAY_MINUTES = 24 * 60
 
 _P = ParamSpec("_P")
@@ -234,7 +235,8 @@ class Device:
         self._command_transaction_owner: asyncio.Task[Any] | None = None
         self._command_transaction_depth = 0
         self._command_generation = 0
-        self._background_refresh_task: asyncio.Task[bool] | None = None
+        self._background_refresh_task: asyncio.Task[bool | None] | None = None
+        self._background_refresh_warm = False
         self._last_mode_report: float | None = None
         self._transition_tasks: set[asyncio.Task[Any]] = set()
         # Preserve the exact colour HA requested while the decoded physical
@@ -286,7 +288,12 @@ class Device:
         try:
             background = self._background_refresh_task
             if background is not None and background is not task and not background.done():
-                if not background.cancelling():
+                # Let an in-progress warm read finish briefly and hand over
+                # its link. This grace applies only when controls arrive; it
+                # must not shorten ordinary background/proxy read timeouts.
+                if self._background_refresh_warm and not background.cancelling():
+                    await asyncio.wait({background}, timeout=BACKGROUND_REFRESH_HANDOFF_TIMEOUT)
+                if not background.done() and not background.cancelling():
                     background.cancel()
                 try:
                     await asyncio.shield(background)
@@ -2354,6 +2361,7 @@ class Device:
             lock = getattr(self.client, name, None)
             if lock is not None and lock.locked():
                 return None
+        self._background_refresh_warm = self.connected
         task = asyncio.create_task(self._async_background_refresh())
         self._background_refresh_task = task
         try:
@@ -2369,14 +2377,20 @@ class Device:
         finally:
             if self._background_refresh_task is task:
                 self._background_refresh_task = None
+                self._background_refresh_warm = False
 
-    async def _async_background_refresh(self) -> bool:
+    async def _async_background_refresh(self) -> bool | None:
         """Use existing native reads without changing mode, power or channels."""
+        # Foreground work can arrive after the poll task is created but before
+        # it runs. Yield without making it wait for a read that hasn't started.
+        if self._queued_transactions or self._command_transaction_lock.locked() or self._transition_tasks:
+            return None
         async with self.command_transaction(supersede_transition=False):
             client = self.client
             if client is None:
                 return False
             was_connected = self.connected
+            self._background_refresh_warm = was_connected
             complete = False
             try:
                 self.diagnostics["mode_refresh_attempted_at"] = datetime.now(UTC).isoformat()
@@ -2399,16 +2413,27 @@ class Device:
                 return False
             finally:
                 self.diagnostics["mode_refresh_status"] = "updated" if complete else "not_updated"
-                # Retire an interrupted read before another command so late
-                # replies cannot overwrite its result. Release polling-only
-                # sessions even under the normal idle connection policy.
-                if not was_connected or not complete:
+                # A successful read may hand the link directly to queued work.
+                # Persistent policy also retains newly established sessions;
+                # idle policy retains only a previously warm session. After-use
+                # and polling-only idle sessions are otherwise released.
+                keep_link = complete and (
+                    self._queued_transactions > 0 or self._active_time == 0 or (was_connected and self._active_time > 0)
+                )
+                if not keep_link:
                     cleanup = asyncio.create_task(client.disconnect())
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        await asyncio.shield(cleanup)
-                        raise
+                    cancelled = False
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            # More than one caller can cancel during unload or
+                            # command handoff. Never release the transaction
+                            # while the protected disconnect is still running.
+                            cancelled = True
+                    cleanup.result()
+                    if cancelled:
+                        raise asyncio.CancelledError
 
     def _record_mode_report(self) -> None:
         """Timestamp an actual mode report, never a command or advertisement."""

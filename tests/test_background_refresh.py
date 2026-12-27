@@ -93,7 +93,7 @@ async def test_poll_skips_without_queueing_or_radio_work(reason):
 
 
 @pytest.mark.asyncio
-async def test_foreground_preempts_blocked_read_without_waiting_for_timeout():
+async def test_foreground_waits_only_short_warm_handoff_before_cancellation_cleanup():
     device = fixture(connected=True)
     reading = asyncio.Event()
     retired = asyncio.Event()
@@ -107,12 +107,13 @@ async def test_foreground_preempts_blocked_read_without_waiting_for_timeout():
 
     device.client.request_state.side_effect = read
     device.client.disconnect.side_effect = disconnect
-    poll = asyncio.create_task(device.async_background_refresh())
-    await reading.wait()
-    async with asyncio.timeout(1):
-        async with device.command_transaction():
-            assert retired.is_set()
-    assert await poll is None
+    with patch("custom_components.fluvalble.core.device.BACKGROUND_REFRESH_HANDOFF_TIMEOUT", 0.01):
+        poll = asyncio.create_task(device.async_background_refresh())
+        await reading.wait()
+        async with asyncio.timeout(1):
+            async with device.command_transaction():
+                assert retired.is_set()
+        assert await poll is None
     device.client.disconnect.assert_awaited_once()
     assert device._command_generation == 1
 
@@ -255,6 +256,173 @@ def test_valid_refresh_interval(value):
 def test_invalid_refresh_interval(value):
     with pytest.raises(vol.Invalid):
         validate_state_refresh_interval(value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_count", [2, 3, 5])
+async def test_repeated_cancellation_keeps_cleanup_owned_until_disconnect_finishes(cancel_count):
+    device = fixture()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def disconnect():
+        cleaning.set()
+        await release.wait()
+        finished.set()
+
+    device.client.disconnect.side_effect = disconnect
+    poll = asyncio.create_task(device.async_background_refresh())
+    await cleaning.wait()
+    for _ in range(cancel_count):
+        poll.cancel()
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    protected = device._command_transaction_lock.locked() and device._background_refresh_task is not None
+    release.set()
+    await asyncio.gather(poll, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert protected, "Repeated cancellation must not release the transaction before disconnect finishes"
+    assert finished.is_set()
+    assert device._background_refresh_task is None
+    assert not device._command_transaction_lock.locked()
+    device.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_time", [-1, 120, 0])
+async def test_foreground_reuses_successfully_drained_warm_poll(active_time):
+    device = fixture(connected=True)
+    device._active_time = active_time
+    reading = asyncio.Event()
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def read(**kwargs):
+        reading.set()
+        await release.wait()
+        device._decode_wifi_update({103: 2})
+        return True
+
+    device.client.request_state.side_effect = read
+    poll = asyncio.create_task(device.async_background_refresh())
+    await reading.wait()
+
+    async def foreground():
+        async with device.command_transaction():
+            device.client.disconnect.assert_not_awaited()
+            assert device.connected
+            entered.set()
+
+    command = asyncio.create_task(foreground())
+    await asyncio.sleep(0)
+    # Release the native read normally; cancelling it would force reconnect.
+    release.set()
+    await asyncio.gather(poll, command)
+    assert entered.is_set()
+    assert not poll.cancelled()
+    device.client.ensure_connected.assert_awaited_once()
+    device.client.request_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_successful_cold_poll_keeps_persistent_connection():
+    device = fixture()
+    device._active_time = 0
+
+    async def connect():
+        device.connected = True
+        device._decode_wifi_update({103: 2})
+        return True
+
+    device.client.ensure_connected.side_effect = connect
+    assert await device.async_background_refresh()
+    assert device.connected
+    device.client.disconnect.assert_not_awaited()
+    device.client.request_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_time", [-1, 120, 0])
+async def test_warm_handoff_keeps_actual_client_until_foreground_completes(active_time):
+    device = fixture(connected=True)
+    device._active_time = active_time
+    ble_device = SimpleNamespace(address=device.address, name="Offline", details={})
+    client = Client(ble_device, status_callback=device.set_connected, active_time=-1)
+    client._active_time = active_time
+    underlying = SimpleNamespace(is_connected=True, disconnect=AsyncMock())
+    client.client = underlying
+    client.ensure_connected = AsyncMock(return_value=True)
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read(**kwargs):
+        reading.set()
+        await release.wait()
+        device._decode_wifi_update({103: 2})
+        return True
+
+    client.request_state = AsyncMock(side_effect=read)
+    device.client = client
+    poll = asyncio.create_task(device.async_background_refresh())
+    await reading.wait()
+
+    async def foreground():
+        async with device.command_transaction():
+            assert client.client is underlying
+            underlying.disconnect.assert_not_awaited()
+
+    command = asyncio.create_task(foreground())
+    await asyncio.sleep(0)
+    release.set()
+    assert await poll
+    await command
+    client.ensure_connected.assert_awaited_once()
+    client.request_state.assert_awaited_once()
+    assert underlying.disconnect.await_count == (1 if active_time < 0 else 0)
+
+
+@pytest.mark.asyncio
+async def test_warm_poll_yields_to_command_queued_before_it_starts():
+    device = fixture(connected=True)
+    poll = asyncio.create_task(device.async_background_refresh())
+    # Let the wrapper queue its worker, but run the control before that worker.
+    await asyncio.sleep(0)
+    async with device.command_transaction():
+        device.client.ensure_connected.assert_not_awaited()
+    assert await poll is None
+
+
+@pytest.mark.asyncio
+async def test_standalone_after_use_poll_releases_a_previously_warm_link():
+    device = fixture(connected=True)
+    device._active_time = -1
+    assert await device.async_background_refresh()
+    device.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handoff_grace_does_not_shorten_uncontended_warm_proxy_read():
+    device = fixture(connected=True)
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read(**kwargs):
+        reading.set()
+        await release.wait()
+        device._decode_wifi_update({103: 2})
+        return True
+
+    device.client.request_state.side_effect = read
+    with patch("custom_components.fluvalble.core.device.BACKGROUND_REFRESH_HANDOFF_TIMEOUT", 0.001):
+        poll = asyncio.create_task(device.async_background_refresh())
+        await reading.wait()
+        await asyncio.sleep(0.01)
+        assert not poll.done()
+        release.set()
+        assert await poll
+    device.client.disconnect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
