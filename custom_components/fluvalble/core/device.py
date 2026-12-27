@@ -248,6 +248,7 @@ class Device:
         self._control_readback_revision = {key: 0 for key in ("mode", "led_on_off", *NUMBERS)}
         self._clock_sync_started = False
         self._clock_sync_offset: timedelta | None = None
+        self._clock_sent_offset: timedelta | None = None
         self._clock_resync_task: asyncio.Task[None] | None = None
         self._clock_sent_offset: timedelta | None = None
         # The app answers the light's offset key with the timezone: seen on this connection, or still to come.
@@ -2596,7 +2597,8 @@ class Device:
             return False
         self._clock_synced = True
         self._clock_sync_started = False
-        # Of the time that was sent: the summer/winter change may have come since.
+        # Retain the offset actually sent. The local offset can change while
+        # the BLE operation awaits completion at a daylight-saving boundary.
         self._clock_sync_offset = self._clock_sent_offset
         self.diagnostics.update(
             {
