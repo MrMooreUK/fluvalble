@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.fluvalble import FluvalRuntimeData
 from custom_components.fluvalble.core import protocol
@@ -18,6 +19,19 @@ from tests.test_device import _old_manual_status
 from tests.test_client import _make_client
 
 ROUTES = [("classic", 328), ("facebd", 532), ("spp", 545)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("unreadable"), HomeAssistantError("unreadable")])
+async def test_unreadable_manual_storage_does_not_allow_overwrite(error):
+    from custom_components.fluvalble import manual_settings
+
+    store = SimpleNamespace(async_load=AsyncMock(side_effect=error))
+    with patch.object(manual_settings, "_store", return_value=store):
+        attach = await manual_settings.async_manual_settings_storage(None, None)
+    d = make_device(328, "classic")
+    attach(d)
+    assert d._manual_settings_save is None
 
 
 def _classic_power_fixture(product):

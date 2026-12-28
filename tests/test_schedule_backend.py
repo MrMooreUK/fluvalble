@@ -1256,7 +1256,7 @@ def _app_points(*rows):
 
 
 def test_factory_schedules_match_the_app():
-    """Numbers copied from FluvalConnect AutoFragment 1536-1656 and ProFragment 1462-1626."""
+    """Factory schedules match the presets FluvalConnect offers for each fixture family."""
     reef, plant, aquasky = (factory_schedules(name) for name in ("reef_legacy", "plant_current", "aquasky_current"))
     assert [list(family["auto"]) for family in (reef, plant, aquasky)] == [
         ["Sunny Reef", "Coral Boost", "Deep Sea Glow"],
@@ -2143,7 +2143,7 @@ def test_unused_effect_windows_do_not_fail_the_readback():
     ],
 )
 def test_card_edits_are_held_to_the_limits_of_the_changed_time(stored, change, message):
-    """FluvalConnect AutoFragment 2280-2357."""
+    """Card edits are held to the same time limits FluvalConnect applies."""
 
     def clock(value):
         return value and {"hour": int(value[:2]), "minute": int(value[3:])}
