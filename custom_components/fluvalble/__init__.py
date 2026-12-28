@@ -26,8 +26,10 @@ from .core import (
     CONFIG_ENTRY_VERSION,
     CONF_ACTIVE_TIME,
     CONF_PING_INTERVAL,
+    CONF_STATE_REFRESH_INTERVAL,
     DEFAULT_ACTIVE_TIME,
     DEFAULT_PING_INTERVAL,
+    DEFAULT_STATE_REFRESH_INTERVAL,
     DOMAIN,
 )
 from .core.device import Device
@@ -92,6 +94,30 @@ class FluvalRuntimeData:
     background_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
     unload_callbacks: list[Callable[[], None]] = field(default_factory=list, repr=False)
     unloading: bool = False
+    state_refresh_task: asyncio.Task | None = field(default=None, repr=False)
+
+
+def _start_background_refresh(hass: HomeAssistant, entry: ConfigEntry, runtime: FluvalRuntimeData) -> None:
+    """Own one poller per loaded BLE entry, without blocking HA startup."""
+    interval = entry.options.get(CONF_STATE_REFRESH_INTERVAL, DEFAULT_STATE_REFRESH_INTERVAL)
+    if (
+        runtime.unloading
+        or runtime.device is None
+        or type(interval) is not int
+        or not 30 <= interval <= 3600
+        or (runtime.state_refresh_task is not None and not runtime.state_refresh_task.done())
+    ):
+        return
+    coroutine = runtime.device.async_background_refresh_loop(interval)
+    create_background = getattr(hass, "async_create_background_task", None)
+    task = (
+        create_background(coroutine, f"Fluval state refresh {entry.entry_id}")
+        if create_background is not None
+        else hass.async_create_task(coroutine)
+    )
+    runtime.state_refresh_task = task
+    runtime.background_tasks.add(task)
+    task.add_done_callback(runtime.background_tasks.discard)
 
 
 if TYPE_CHECKING:
@@ -336,12 +362,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> bo
     attach_manual_settings = await async_manual_settings_storage(hass, entry)
     last_discovery_log = 0.0
 
-    def create_runtime_task(coroutine) -> asyncio.Task:
-        """Create a task owned by this config entry and track it for unload."""
-        task = hass.async_create_task(coroutine)
-        runtime.background_tasks.add(task)
-        task.add_done_callback(runtime.background_tasks.discard)
-        return task
+    platforms_ready = False
 
     def log_discovery_update(message: str, service_info, change) -> None:
         """Throttle noisy BLE advertisement debug logs."""
@@ -417,6 +438,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> bo
                     add_fn(factory(device))
         runtime.pending_add_entities.clear()
 
+        if platforms_ready:
+            _start_background_refresh(hass, entry, runtime)
         _LOGGER.info("Device %s ready", mac)
         return device
 
@@ -443,6 +466,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: FluvalConfigEntry) -> bo
     # immediately (device exists) or stash their add_entities callback
     # (device pending) so _create_device can populate them later.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    platforms_ready = True
+    _start_background_refresh(hass, entry, runtime)
 
     @callback
     def update_ble(
