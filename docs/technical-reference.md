@@ -79,6 +79,10 @@ synchronization sends the Home Assistant host's UTC offset and Unix time using
 keys `101` and `102`; it does not alter the fixture's daylight-saving flag or
 apply another one-hour offset.
 
+The sync runs on each new connection (over local MQTT, after the first state
+read). A connection that stays up is synced again when Home Assistant's UTC
+offset changes; this never opens a Bluetooth connection by itself.
+
 ## Classic manual presets
 
 FluvalConnect exposes four fixture-resident P1-P4 presets only when its product

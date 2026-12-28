@@ -8,9 +8,9 @@ from typing import Any
 def weather_may_be_active(windows: Sequence[dict[str, Any]], moment: datetime) -> bool:
     """Limit static-output uncertainty to enabled timed-weather windows.
 
-    Weekday flags are Monday first, as in the integration's APK packet
-    encoder. For a midnight-spanning interval, the early-hours portion
-    belongs to the day on which the interval started.
+    Weekday flags are Sunday first, as FluvalConnect writes them. For a
+    midnight-spanning interval, the early-hours portion belongs to the day
+    on which the interval started.
     """
     minute = moment.hour * 60 + moment.minute
     for window in windows:
@@ -27,7 +27,7 @@ def weather_may_be_active(windows: Sequence[dict[str, Any]], moment: datetime) -
         except (KeyError, TypeError, ValueError, AttributeError):
             return True
         start, end = start_h * 60 + start_m, end_h * 60 + end_m
-        weekday = moment.weekday()
+        weekday = moment.isoweekday() % 7  # Sunday = 0
         if start < end:
             active = start <= minute < end
         elif start > end:

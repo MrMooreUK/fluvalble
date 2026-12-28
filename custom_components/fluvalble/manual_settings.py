@@ -3,6 +3,7 @@
 import logging
 
 from homeassistant.helpers.storage import Store
+from homeassistant.exceptions import HomeAssistantError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,9 +26,9 @@ async def async_manual_settings_storage(hass, entry):
     store = _store(hass, entry)
     try:
         saved = await store.async_load()
-    except OSError:
+    except (OSError, HomeAssistantError):
         _LOGGER.warning("Unable to load Fluval Manual settings", exc_info=True)
-        saved = None
+        return lambda device: device.configure_manual_settings(None, None)
 
     def attach(device):
         async def persist(levels):

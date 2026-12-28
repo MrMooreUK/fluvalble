@@ -576,3 +576,10 @@ def test_cbor_signed_timezone_offset():
     packet = protocol.cbor_map({protocol.WIFI_TZ_OFFSET_KEY: -150})
     decoded = protocol.decode_cbor_map(packet)
     assert decoded[protocol.WIFI_TZ_OFFSET_KEY] == -150
+
+
+@pytest.mark.parametrize("length,windows", [(0, None), (6, 1), (8, None), (12, 1), (42, 1)])
+def test_spp_timed_effect_readback_accepts_whole_records(length, windows):
+    blob = (bytes((0x80, 12, 0, 12, 10, 1)) + bytes(36))[:length]
+    decoded = protocol.decode_spp_effect_schedule({15: blob})
+    assert decoded is None if windows is None else len(decoded) == windows

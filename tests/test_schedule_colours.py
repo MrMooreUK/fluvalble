@@ -14,6 +14,19 @@ from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.products import PRODUCTS
 
 
+@pytest.mark.parametrize(
+    "block,tail",
+    [(b"", b""), (bytes((0, 23, 15)), bytes((0, 23, 15))), (bytes((0, 0xFF, 0xFF)), bytes((0, 22, 0)))],
+)
+def test_classic_shutoff_off_keeps_the_lamps_block(block, tail):
+    body = bytes((1, 7, 0, 8, 0, 1, 2, 3, 4, 19, 0, 20, 0, 0, 0, 0, 0)) + block
+    raw = protocol.decode_old_auto_schedule(body, channel_count=4)
+    assert raw["sleep"] is None
+    assert "sleep_off" not in editor_schedule(raw)
+    packet = colour_packet(raw, transport="classic", channel_count=4, levels=[5, 2, 3, 4], target="day")
+    assert packet[2:-1] == bytes((7, 0, 8, 0, 5, 2, 3, 4, 19, 0, 20, 0, 0, 0, 0, 0)) + tail
+
+
 def test_issue_133_actual_spp_capture_preserves_auto_and_all_eight_pro_points():
     # Public issue capture: no device identifiers; SPP state in Automatic mode.
     raw = bytes.fromhex(
