@@ -45,8 +45,12 @@ from .effects import (
     four_effect_name,
 )
 from . import protocol
-from .products import product_from_id
+from .products import (
+    firmware_from_manufacturer_data,
+    product_from_id,
+)
 from .scheduled_state import interpolate_levels, weather_may_be_active
+from .schedule_colours import editor_schedule
 
 if TYPE_CHECKING:
     from .mqtt_client import MqttClient
@@ -108,6 +112,10 @@ PREVIOUS_MODE_RESTORE_DELAY = 3
 BACKGROUND_REFRESH_TIMEOUT = 10
 BACKGROUND_REFRESH_HANDOFF_TIMEOUT = STATE_NOTIFY_TIMEOUT
 DAY_MINUTES = 24 * 60
+# FluvalConnect's preview: position = int(tick * 3.33), one tick per 100 ms.
+PREVIEW_MINUTES_PER_SECOND = 33.3
+PREVIEW_TICK_SECONDS = 0.1
+LOST_TRACK = "Home Assistant lost track of the light before the command was sent. Try again"
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -177,7 +185,7 @@ class Device:
         )
         self.lamp_profile = config_data.get(CONF_LAMP_PROFILE, DEFAULT_LAMP_PROFILE)
         self._channel_count_hint: int | None = None
-        self._schedule_revisions = {"native_auto_schedule": 0, "native_pro_schedule": 0}
+        self._schedule_revisions = {"native_auto_schedule": 0, "native_pro_schedule": 0, "native_effect_schedule": 0}
         self.address = (config_data.get("mac") or (device.address if device else "")).upper()
         self.client: "Client | MqttClient | None" = None
         self._ping_interval = ping_interval
@@ -207,6 +215,12 @@ class Device:
         self.values["led_on_off"] = False
         self.values["effect"] = None
         self._effect_readback_revision = 0
+        self._send_mark: dict[str, int] | None = None
+        self._level_mark: dict[str, int] = {}  # the light's report counts when the last level packet left
+        self.connection_losses = 0
+        self._whole_manual_reports = 0
+        # The last timed-effect record a FACEBD light reported, empty windows included.
+        self.effect_record = b""
         # Raw stored payload, validated lazily because the channel count of an
         # unidentified fixture can change after the first readback.
         self._stored_manual_settings: Any = None
@@ -214,6 +228,9 @@ class Device:
         self._session_manual_settings: dict[str, int] | None = None
         self._session_manual_identity: tuple[Any, ...] | None = None
         self._manual_settings_save: Callable[[dict[str, int]], Awaitable[None]] | None = None
+        # P1-P4 banks for current lights, keyed by slot number as a string.
+        self._manual_presets: dict[str, Any] = {}
+        self._manual_presets_save: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         # Set only when the latest Restore was refused for not being in Manual,
         # so the button shows that message instead of a stale BLE client error.
         self.restore_refusal_message: str | None = None
@@ -226,12 +243,18 @@ class Device:
         # Immutable readback projections, separate from editable schedule and
         # manual channel caches used by commands.
         self._reported_schedule_points: dict[str, tuple[tuple[int, tuple[int, ...]], ...]] = {}
+        self._classic_reported_mode: str | None = None
+        # The raw schedule fields a current light reported last.
+        self._schedule_fields: dict[int, Any] = {}
         self._scheduled_power_off = False
         self._control_readback_revision = {key: 0 for key in ("mode", "led_on_off", *NUMBERS)}
         self._clock_sync_started = False
         self._clock_sync_offset: timedelta | None = None
         self._clock_sent_offset: timedelta | None = None
         self._clock_resync_task: asyncio.Task[None] | None = None
+        # The app answers the light's offset key with the timezone: seen on this connection, or still to come.
+        self._offset_reported = False
+        self._offset_awaited = False
         self._clock_sync_lock = asyncio.Lock()
         self._command_transaction_lock = asyncio.Lock()
         self._queued_transactions = 0
@@ -251,9 +274,14 @@ class Device:
         self._commanded_channels: dict[str, int] | None = None
         self._commanded_at: float | None = None
         self._effect_restore_channels: dict[str, int] | None = None
+        # Classic lamps are zeroed to clear weather on Off; this is the mix owed to the next On.
+        self.effect_off_mix: dict[str, int] | None = None
         self._restore_previous_mode = bool(config_data.get(CONF_RESTORE_PREVIOUS_MODE, DEFAULT_RESTORE_PREVIOUS_MODE))
         self._channel_restore_mode: str | None = None
         self._channel_restore_task: asyncio.Task[None] | None = None
+        self._preview_task: asyncio.Task[None] | None = None
+        # The light did not take the last stop; the next command sends it again.
+        self._preview_stop_owed = False
         self._reachability_unsub: Callable[[], None] | None = None
         self._advertisement_time: float | None = None
 
@@ -276,8 +304,14 @@ class Device:
         return bool(self.client or self.conn_info.get("last_seen"))
 
     @contextlib.asynccontextmanager
-    async def command_transaction(self, *, supersede_transition: bool = True) -> AsyncIterator[None]:
-        """Serialize a complete command while allowing nested device helpers."""
+    async def command_transaction(
+        self, *, supersede_transition: bool = True, stop_preview: bool | None = None
+    ) -> AsyncIterator[None]:
+        """Serialize a complete command while allowing nested device helpers.
+
+        A command that supersedes transitions also stops a running preview first;
+        reads and background work pass stop_preview=False.
+        """
         task = asyncio.current_task()
         if task is not None and self._command_transaction_owner is task:
             self._command_transaction_depth += 1
@@ -320,6 +354,8 @@ class Device:
         if supersede_transition:
             self._command_generation += 1
         try:
+            if supersede_transition if stop_preview is None else stop_preview:
+                await self._async_end_preview()
             yield
         finally:
             try:
@@ -332,8 +368,134 @@ class Device:
 
     async def _disconnect_after_use(self) -> None:
         """Release an on-demand BLE link while holding the transaction lock."""
-        if self._active_time < 0 and isinstance(self.client, Client):
+        if self._active_time < 0 and not self.preview_running and isinstance(self.client, Client):
             await self.client.disconnect()
+
+    @property
+    def preview_running(self) -> bool:
+        """Return true while the lamp is being shown its programmed day."""
+        return self._preview_task is not None
+
+    async def async_start_preview(self, expected_mode: str | None = None) -> None:
+        """Show the programmed day in about 43 s; raise ValueError when refused.
+
+        The light only plays the schedule of its current mode; expected_mode refuses any other.
+        """
+        # A refused preview leaves a running transition or preview alone.
+        async with self.command_transaction(supersede_transition=False):
+            if not await self._async_prepare_command(refresh_state=True) or self.client is None:
+                raise ValueError(self.command_error_message())
+            mode = self.values.get("mode")
+            if mode not in ("automatic", "professional"):
+                raise ValueError("Select Automatic or Professional mode on the light before previewing")
+            if expected_mode not in (None, mode):
+                raise ValueError(
+                    f"Select {expected_mode.capitalize()} mode on the light before previewing this schedule"
+                )
+            current = self._uses_wifi_protocol() or self._uses_spp_protocol()
+            curve = () if current else await self._async_read_preview_curve(mode)
+            # A stop the light did not take is sent again by the next command; the new start replaces that preview.
+            await self.async_supersede()
+            self.cancel_channel_mode_restore()
+            if current:
+                # A refused or cancelled start may still have reached the light.
+                self._preview_stop_owed = True
+                self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(0), mode)
+                if self._preview_stop_owed:
+                    raise ValueError(self.command_error_message())
+            self._preview_task = asyncio.create_task(self._async_run_preview(curve, mode))
+
+    async def async_stop_preview(self, *, always: bool = False) -> bool:
+        """Stop a running preview; false if the lamp did not take the stop.
+
+        always sends the stop even when none is due: over local MQTT nothing tells that one got lost.
+        """
+        async with self.command_transaction(supersede_transition=False, stop_preview=False):
+            self._preview_stop_owed |= always
+            return await self._async_end_preview()
+
+    async def _async_read_preview_curve(self, mode: str) -> tuple[tuple[int, tuple[int, ...]], ...]:
+        """Classic lamps only take levels, so read their schedule first."""
+        key = "native_auto_schedule" if mode == "automatic" else "native_pro_schedule"
+        if await self.async_refresh_state(schedule=key) and self.values.get("mode") == mode:
+            schedule = editor_schedule(self.values.get(key))
+            points = self._classic_auto_schedule_points(schedule) if mode == "automatic" else schedule or []
+            curve = tuple((p["minute"], tuple(p[channel] for channel in self.numbers())) for p in points)
+            if interpolate_levels(curve, 0) is not None:
+                return curve
+        raise ValueError("The light does not report a schedule to preview")
+
+    def _preview_packet(self, value: int) -> bytes:
+        """Position/stop for current controllers; classic has only a stop frame."""
+        if self._uses_wifi_protocol():
+            return protocol.cbor_map({119: value})
+        if self._uses_spp_protocol():
+            return protocol.spp_command({51: value})
+        return protocol.old_packet(bytes((0x68, protocol.OLD_AUTO_PREVIEW_STOP)))
+
+    async def _async_send_preview(self, packet: bytes, mode: str | None = None) -> bool:
+        """Send one preview packet; with mode, only while the light is still in it."""
+        # Unpaced and unverified; not a user command, so no write diagnostics.
+        still_valid = None if mode is None else lambda: self._state_current() and self.values.get("mode") == mode
+        return self.client is not None and bool(
+            await self.client.send_now(packet, verify=False, pace=False, still_valid=still_valid)
+        )
+
+    async def _async_run_preview(self, curve, mode: str) -> None:
+        """Stream classic levels, or wait while a current lamp runs the day itself."""
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            # Position comes from elapsed time, so a slow link skips frames.
+            while (minute := int((loop.time() - started) * PREVIEW_MINUTES_PER_SECOND)) < DAY_MINUTES - 1:
+                if levels := interpolate_levels(curve, minute):
+                    frame = bytearray((0x68, protocol.OLD_AUTO_PREVIEW))
+                    for level in levels:
+                        frame.extend(level.to_bytes(2, "big"))
+                    async with self.command_transaction(supersede_transition=False):
+                        if not await self._async_send_preview(protocol.old_packet(frame), mode):
+                            await self._async_send_preview_stop(DAY_MINUTES - 1)
+                            return
+                elif isinstance(self.client, Client):
+                    self.client.ping()
+                await asyncio.sleep(PREVIEW_TICK_SECONDS)
+            async with self.command_transaction(supersede_transition=False):
+                self._preview_task = None
+                await self._async_send_preview_stop(DAY_MINUTES)
+        finally:
+            if self._preview_task is task:
+                self._preview_task = None
+                async with self.command_transaction(supersede_transition=False):
+                    pass  # releases an on-demand link after a failed frame
+
+    async def async_supersede(self) -> bool:
+        """End a running transition and preview, inside a transaction; false if the lamp did not take the stop."""
+        self._command_generation += 1
+        return await self._async_end_preview()
+
+    async def _async_end_preview(self) -> bool:
+        """Cancel the preview and tell the lamp, inside an active transaction."""
+        task = self._preview_task
+        if task is asyncio.current_task() or (task is None and not self._preview_stop_owed):
+            return True
+        self._preview_stop_owed = True
+        self._drop_preview()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        # Sends the stop that is due, once the connection tells which protocol the light speaks.
+        return await self._async_prepare_command() and not self._preview_stop_owed
+
+    async def _async_send_preview_stop(self, position: int) -> bool:
+        self._preview_stop_owed = not await self._async_send_preview(self._preview_packet(position))
+        return not self._preview_stop_owed
+
+    def _drop_preview(self) -> None:
+        """End the preview task without sending anything."""
+        task = self._preview_task
+        if task is not None and task is not asyncio.current_task():
+            self._preview_task = None
+            task.cancel()
 
     def touch_seen(self, *, rssi: int | None = None, notify: bool = True) -> None:
         """Record successful advertisement, connection, or command activity."""
@@ -363,7 +525,8 @@ class Device:
             self._channel_restore_mode = None
 
     async def async_cancel_channel_mode_restore(self) -> None:
-        """Cancel and finish a pending mode-restoration task during unload."""
+        """Cancel and finish pending background tasks during unload."""
+        self._drop_preview()
         if self._clock_resync_task is not None:
             self._clock_resync_task.cancel()
             await asyncio.gather(self._clock_resync_task, return_exceptions=True)
@@ -512,6 +675,11 @@ class Device:
             if product is not None and product.model is not None:
                 self.model = product.model
                 self.conn_info["model"] = self.model
+        # Only classic lights advertise firmware; current ones report it in readback.
+        if (firmware := firmware_from_manufacturer_data(advertisement.manufacturer_data)) is not None:
+            if self._store_firmware_version(firmware):
+                for handler in self.updates_component:
+                    handler()
         self.facebd = self._uses_facebd_protocol(
             device.name,
             advertisement.service_uuids,
@@ -626,9 +794,11 @@ class Device:
             else:
                 self._schedule_reachability_refresh()
         else:
+            self.connection_losses += 1
             # Allow clock sync again on the next successful connect (#8).
             self._clock_synced = False
             self._clock_sync_started = False
+            self._offset_reported = self._offset_awaited = False
             self._schedule_reachability_refresh()
 
         for handler in self.updates_connect:
@@ -705,6 +875,21 @@ class Device:
         )
         return True
 
+    def _merge_schedule_fields(
+        self, data: dict[int, Any], key: str, fields: tuple[int, ...], decode: Callable[..., Any]
+    ) -> bool:
+        """Apply a report of some fields of a known schedule; its other fields are older, so it is not a fresh one."""
+        reported = {field: data[field] for field in fields if field in data}
+        self._schedule_fields.update(reported)
+        if not reported or not self._schedule_revisions[key]:
+            return False
+        # None when the fields do not fit together: the schedule is unknown until the rest arrives.
+        schedule = decode(self._schedule_fields, channel_count=self._resolved_channel_count())
+        if schedule == self.values.get(key):
+            return False
+        self.values[key] = self.diagnostics[key] = schedule
+        return True
+
     def uses_classic_scheduled_state(self) -> bool:
         """Whether the active classic mode omits live channel/power readback."""
         return (
@@ -779,6 +964,7 @@ class Device:
             }
             for window in windows
         ]
+        self._schedule_revisions["native_effect_schedule"] += 1
         self.values["native_effect_schedule"] = normalized
         self.diagnostics["native_effect_schedule"] = normalized
         if protocol_name == "spp" and self.uses_plant_spectrum():
@@ -792,6 +978,13 @@ class Device:
                 "native_schedule_readback_at": datetime.now(UTC).isoformat(),
             }
         )
+        return True
+
+    def _forget_effect_schedule(self) -> bool:
+        """The light reported timed effects that cannot be read, so what was read before no longer holds."""
+        if self.values.get("native_effect_schedule") is None:
+            return False
+        self.values["native_effect_schedule"] = None
         return True
 
     def numbers(self) -> list[str]:
@@ -1070,6 +1263,12 @@ class Device:
             return four_effect_list()
         return classic_effect_list() if self.supports_classic_effects() or self.supports_facebd_effects() else []
 
+    def effect_window_limit(self) -> int:
+        """Return how many timed effects this light stores."""
+        if not self.effect_list():
+            return 0
+        return 7 if self._uses_wifi_protocol() and int(self.firmware_version or 0) > 6 else 1
+
     def supports_facebd_effects(self) -> bool:
         """Return whether BLE evidence identifies an effect-capable FACEBD controller."""
         if not self._uses_wifi_protocol():
@@ -1117,7 +1316,7 @@ class Device:
 
     def _channels_after_effect(self) -> dict[str, int]:
         """Return the last known static channel mix for leaving an effect."""
-        targets = self._effect_restore_channels or self._channel_snapshot()
+        targets = self._effect_restore_channels or self.effect_off_mix or self._channel_snapshot()
         # The APK never invents a full-brightness neutral channel when no
         # static state exists. Preserve an exact known snapshot, or write the
         # exact all-zero manual state and let the normal power path switch off.
@@ -1150,14 +1349,10 @@ class Device:
             )
             return False
 
-        old_restore = self._effect_restore_channels
-        if not self.values.get("effect"):
-            static_channels = self._channel_snapshot()
-            if any(static_channels.values()):
-                self._effect_restore_channels = static_channels
-
+        classic = not spp and not facebd
         packets: list[tuple[str, bytes]] = []
-        if self.values.get("mode") != "manual":
+        # A classic light reports the user's mix in Manual mode only, so its last answer must be from there.
+        if self.values.get("mode") != "manual" or (classic and self._classic_reported_mode not in (None, "manual")):
             packets.append(
                 (
                     "mode",
@@ -1168,17 +1363,16 @@ class Device:
                     else protocol.old_mode_packet(MODE_TO_CODE["manual"]),
                 )
             )
-        if not self.values.get("led_on_off"):
-            packets.append(
-                (
-                    "power",
-                    protocol.spp_switch_packet(True)
-                    if spp
-                    else protocol.wifi_switch_packet(True)
-                    if facebd
-                    else protocol.old_switch_packet(True),
-                )
+        packets.append(
+            (
+                "power",
+                protocol.spp_switch_packet(True)
+                if spp
+                else protocol.wifi_switch_packet(True)
+                if facebd
+                else protocol.old_switch_packet(True),
             )
+        )
         product = product_from_id(self.product_id)
         packets.append(
             (
@@ -1194,15 +1388,38 @@ class Device:
             )
         )
 
+        restore = None
+
+        def take_mix() -> bool:
+            # The light may report another mix until the packet leaves. Once an effect runs, decoding remembers the mix.
+            nonlocal restore
+            restore = None
+            if not self.values.get("effect"):
+                mix = self._channel_snapshot()
+                if not any(mix.values()):
+                    mix = self.effect_off_mix or mix
+                restore = mix if any(mix.values()) else None
+            return self.values.get("mode") == "manual"
+
         for kind, packet in packets:
-            revisions = dict(self._control_readback_revision)
-            effect_revision = self._effect_readback_revision
-            if not await self._async_send_packet(packet):
-                if not self.values.get("effect"):
-                    self._effect_restore_channels = old_restore
+            if kind == "power" and self.values.get("led_on_off"):
+                continue
+            revisions = self._mark_send()
+            if not await self._async_send_packet(packet, still_valid=take_mix if kind == "effect" else None):
+                self._keep_effect_mix(restore)
                 return False
             # Each command commits independently; later failure cannot undo it.
             if kind == "mode":
+                if classic and not self._fresh_manual_bank(revisions):
+                    # The mode stays as it was, so another attempt reads again.
+                    if not await self.async_refresh_state(manual=True):
+                        # The light took the Manual packet; its schedule no longer runs.
+                        if self._control_readback_revision["mode"] == revisions["mode"]:
+                            self.values["mode"] = "manual"
+                        self._set_diagnostic_error(
+                            "manual_channels_unavailable", "Unable to read current Manual channels"
+                        )
+                        return False
                 if self._control_readback_revision["mode"] == revisions["mode"]:
                     self.values["mode"] = "manual"
                 elif self.values.get("mode") != "manual":
@@ -1217,15 +1434,25 @@ class Device:
                     self._set_diagnostic_error("power_unconfirmed", "Fixture readback did not confirm power On")
                     return False
 
-        if self._effect_readback_revision == effect_revision:
+        unreported = self._effect_readback_revision == revisions["effect"]
+        if unreported:
             self.values["effect"] = effect
-        elif self.values.get("effect") != effect:
+        self._keep_effect_mix(restore)
+        if not unreported and self.values.get("effect") != effect:
             self._set_diagnostic_error("effect_unconfirmed", "Fixture readback did not confirm the requested effect")
             return False
         self.clear_commanded_light()
         for handler in self.updates_component:
             handler()
         return True
+
+    def _keep_effect_mix(self, mix: dict[str, int] | None) -> None:
+        """Remember the user's mix while an effect runs over it."""
+        if mix and self.values.get("effect"):
+            self._effect_restore_channels = mix
+            if self.supports_classic_effects():
+                # Off clears a classic light's own bank, so this one outlives Off and a restart.
+                self.effect_off_mix = mix
 
     @serialized_device_command
     async def async_stop_effect(self) -> bool:
@@ -1430,8 +1657,9 @@ class Device:
         allow_noop: bool = True,
         brightness: int | None = None,
         default_channels: Callable[[], dict[str, int]] | None = None,
+        confirm_manual: bool = False,
     ) -> bool:
-        """Apply one channel frame inside an active command transaction."""
+        """Apply one channel frame inside an active command transaction; confirm_manual fails it without a matching readback."""
         if brightness is None and not self._valid_channel_request(values):
             return False
         self.cancel_channel_mode_restore(clear_saved_mode=not restore_mode_on_zero)
@@ -1447,8 +1675,13 @@ class Device:
         channels = self.numbers()
         if brightness is None and not self._valid_channel_request(values):
             return False
+        # After a dropped report the cached levels may be behind the light: nothing is filled in or left out by them.
+        stale = self._state_stale()
+        if stale and (brightness is not None or set(values) != set(channels)):
+            self._set_diagnostic_error("write_failed", LOST_TRACK)
+            return False
         effect_active = bool(self.values.get("effect"))
-        force = force or effect_active
+        force = force or effect_active or stale
         targets = {channel: max(0, min(100, int(values.get(channel, self.values[channel])))) for channel in channels}
         if not targets:
             return False
@@ -1462,6 +1695,10 @@ class Device:
             and all(int(self.values.get(channel, -1)) == value for channel, value in targets.items())
         ):
             _LOGGER.debug("Skipping Fluval channel write because targets are unchanged: %s", targets)
+            if self.effect_off_mix:
+                self.effect_off_mix = None  # an explicit all-zero request must not be undone by the next On
+                for handler in self.updates_component:
+                    handler()
             return True
 
         if expected_manual_identity is not None and self._manual_identity() != expected_manual_identity:
@@ -1477,7 +1714,6 @@ class Device:
         needs_manual_bank = brightness is not None
 
         if self.values.get("mode") != "manual":
-            readback_revisions = dict(self._control_readback_revision)
             needs_manual_bank = needs_manual_bank or set(values) != set(self.numbers())
             previous_mode = cast(Any, self.values.get("mode"))
             if (
@@ -1487,16 +1723,17 @@ class Device:
                 and previous_mode in {"automatic", "professional"}
             ):
                 self._channel_restore_mode = previous_mode
-            mode_revision = self._control_readback_revision["mode"]
-            if self._uses_wifi_protocol():
-                ok = await self._async_send_packet(protocol.wifi_mode_packet(MODE_TO_CODE["manual"]))
-            elif self._uses_spp_protocol():
-                ok = await self._async_send_packet(protocol.spp_mode_packet(MODE_TO_CODE["manual"]))
-            else:
-                ok = await self._async_send_packet(protocol.old_mode_packet(MODE_TO_CODE["manual"]))
-            if not ok:
+            build_mode = (
+                protocol.wifi_mode_packet
+                if self._uses_wifi_protocol()
+                else protocol.spp_mode_packet
+                if self._uses_spp_protocol()
+                else protocol.old_mode_packet
+            )
+            readback_revisions = self._mark_send()
+            if not await self._async_send_packet(build_mode(MODE_TO_CODE["manual"])):
                 return False
-            if self._control_readback_revision["mode"] == mode_revision:
+            if self._control_readback_revision["mode"] == readback_revisions["mode"]:
                 self.values["mode"] = "manual"
             elif self.values.get("mode") != "manual":
                 self._set_diagnostic_error("manual_mode_unconfirmed", "Fixture readback did not confirm Manual mode")
@@ -1517,12 +1754,12 @@ class Device:
                 return False
         else:
             channels = self.numbers()
-            peak = max(int(self.values[channel]) for channel in channels)
+            source = self.values
+            if self.effect_off_mix and not any(self._channel_values()):
+                source = self.effect_off_mix
+            peak = max(int(source[channel]) for channel in channels)
             values = (
-                {
-                    channel: min(100, max(0, round(int(self.values[channel]) * brightness / peak)))
-                    for channel in channels
-                }
+                {channel: min(100, max(0, round(int(source[channel]) * brightness / peak))) for channel in channels}
                 if peak
                 else default_channels()
                 if default_channels is not None
@@ -1535,27 +1772,60 @@ class Device:
         old_values = dict(self.values)
         targets = {channel: max(0, min(100, int(values.get(channel, self.values[channel])))) for channel in channels}
         changed_channels = [channel for channel, value in targets.items() if int(old_values.get(channel, -1)) != value]
-        single_channel = changed_channels[0] if len(changed_channels) == 1 and not force else None
+        # Levels cached before a dropped report cannot say which channels differ.
+        narrow = len(changed_channels) == 1 and not force and not self._state_stale()
+        single_channel = changed_channels[0] if narrow else None
         for channel, value in targets.items():
             self.values[channel] = value
-        manual_revisions = dict(self._control_readback_revision)
         ok = await self._async_send_channel_state(
             old_values,
             force_power=force,
             single_channel=single_channel,
+            whole=set(values) == set(channels),
         )
         if ok:
-            if remember_manual and self._manual_settings_save is not None:
-                await self._async_remember_manual(targets, manual_revisions)
+            mark = self._level_mark
+            if self._effect_reported_since(mark):
+                # The same old answer can still name the effect these levels ended.
+                with contextlib.suppress(TimeoutError, BleakError):
+                    await self.async_refresh_state(manual=True, effect=True)
+            confirmed = True
+            if confirm_manual:
+                try:
+                    confirmed = await self._async_confirm_manual(targets, mark)
+                except (TimeoutError, BleakError):
+                    confirmed = False
+            elif remember_manual and self._manual_settings_save is not None:
+                await self._async_remember_manual(targets, mark)
+            # Confirmation already owns recovery of a stale level report.
+            # Do not spend another read timeout on the same command.
+            if not (
+                confirm_manual or (remember_manual and self._manual_settings_save is not None and any(targets.values()))
+            ):
+                await self._async_reread_levels(targets)
+            # An effect the light reports after the levels left did not stop; its mix is still owed.
+            ok = not self._effect_reported_since(mark)
             # Physical channel values are authoritative. Forget any cached RGB
             # request and refresh both exact sliders and the light's best-fit
             # display state without writing that approximation back.
             self.clear_commanded_light()
-            if effect_active:
+            if not ok:
+                self._set_diagnostic_error("effect_still_active", "The light still reports an effect")
+            elif effect_active:
                 self._clear_effect_state()
+            # The mix is owed until the light is lit with it; an explicit all-zero request must not be undone by the next On.
+            if not any(targets.values()) or (
+                ok and self._on_in_manual_without_effect() and any(self._channel_values())
+            ):
+                self.effect_off_mix = None
+            if ok and not confirmed:
+                self._set_diagnostic_error(
+                    "manual_restore_unconfirmed", "Manual settings write was not confirmed by readback"
+                )
+                ok = False
             for handler in self.updates_component:
                 handler()
-            if restore_mode_on_zero and not any(targets.values()):
+            if ok and restore_mode_on_zero and not any(targets.values()):
                 self._schedule_channel_mode_restore()
         return ok
 
@@ -1572,13 +1842,30 @@ class Device:
             self._control_readback_revision[key] > revisions.get(key, 0) for key in ("mode", *self.numbers())
         )
 
-    def _manual_identity(self) -> tuple[Any, ...]:
-        return (self.mac, self.product_id, self.spectrum_profile(), tuple(self.numbers()))
+    def _effect_reported_since(self, revisions: dict[str, int]) -> bool:
+        return bool(self.values.get("effect")) and self._effect_readback_revision > revisions.get("effect", 0)
 
-    def configure_manual_settings(self, saved, persist) -> None:
+    def _manual_identity(self) -> tuple[Any, ...]:
+        return (self.mac.upper(), self.product_id, self.spectrum_profile(), tuple(self.numbers()))
+
+    def configure_manual_settings(self, saved, persist, persist_presets=None) -> None:
         """Attach HA storage without connecting, writing or changing current values."""
         self._manual_settings_save = persist
+        self._manual_presets_save = persist_presets
         self._stored_manual_settings = saved
+        presets = saved.get("presets") if isinstance(saved, dict) else None
+        self._manual_presets = dict(presets) if isinstance(presets, dict) else {}
+        if isinstance(saved, dict) and (mix := self._valid_bank(saved.get("effect_mix"))):
+            self.effect_off_mix = mix
+
+    def stored_bank(self, levels: dict[str, int]) -> dict[str, Any]:
+        """Return levels in the form _valid_bank reads back."""
+        return {
+            "mac": self.mac.upper(),
+            "product_id": self.product_id,
+            "spectrum_profile": self.spectrum_profile(),
+            "levels": [levels[channel] for channel in self.numbers()],
+        }
 
     def _current_manual_bank(self) -> tuple[dict[str, int], tuple[Any, ...]] | None:
         """Return the saved bank and identity only if it fits the fixture as identified now."""
@@ -1587,18 +1874,24 @@ class Device:
             if self._session_manual_identity != identity:
                 return None
             return dict(self._session_manual_settings), identity
-        saved = self._stored_manual_settings
-        if not isinstance(saved, dict) or saved.get("mac") != self.mac or saved.get("product_id") != self.product_id:
+        levels = self._valid_bank(self._stored_manual_settings)
+        return None if levels is None else (levels, identity)
+
+    def _valid_bank(self, saved: object) -> dict[str, int] | None:
+        """Return one stored bank only if it fits the fixture as identified now."""
+        if not isinstance(saved, dict) or saved.get("product_id") != self.product_id:
+            return None
+        if str(saved.get("mac")).upper() != self.mac.upper():  # Bluetooth adapters differ in letter case
             return None
         if saved.get("spectrum_profile") != self.spectrum_profile():
             return None
-        channels = identity[3]
+        channels = self.numbers()
         levels = saved.get("levels")
         if not isinstance(levels, list) or len(levels) != len(channels):
             return None
         if any(type(value) is not int or not 0 <= value <= 100 for value in levels):
             return None
-        return dict(zip(channels, levels, strict=True)), identity
+        return dict(zip(channels, levels, strict=True))
 
     @property
     def _last_manual_settings(self) -> dict[str, int] | None:
@@ -1616,23 +1909,39 @@ class Device:
         return self._current_manual_bank() is not None
 
     async def _async_confirm_manual(self, expected, revisions) -> bool:
-        """Require a complete fresh Manual report, not optimistic command values."""
+        """Require one reply with Manual mode and every level, and no effect reported since the level packet left.
 
-        def confirmed():
-            return (
-                self.values.get("mode") == "manual"
-                and self._control_readback_revision["mode"] > revisions.get("mode", 0)
-                and all(
-                    self._control_readback_revision[channel] > revisions.get(channel, 0)
-                    and self.values.get(channel) == value
-                    for channel, value in expected.items()
-                )
-            )
+        Parts of several reports do not add up to one state. Without one whole report since the packet
+        left, on the connection it left on, the light is read again.
+        """
+        if self._effect_reported_since(revisions):
+            return False
+        if (
+            revisions.get("losses") != self.connection_losses
+            or self._whole_manual_reports == revisions.get("whole")
+            or self.values.get("mode") != "manual"
+            # First-generation lights can answer a level packet with their state from before it.
+            or any(self.values.get(channel) != value for channel, value in expected.items())
+        ) and not await self.async_refresh_state(manual=True):
+            return False
+        return (
+            self.values.get("mode") == "manual"
+            and not self._effect_reported_since(revisions)
+            and all(self.values.get(channel) == value for channel, value in expected.items())
+        )
 
-        if not confirmed():
-            if not await self.async_refresh_state():
-                return False
-        return confirmed()
+    async def _async_reread_levels(self, sent, always: bool = False) -> None:
+        """Read again when the levels held are not the ones sent.
+
+        First-generation lights can answer a level packet with their state from before it.
+        """
+        if always or any(self.values.get(channel) != value for channel, value in sent.items()):
+            read = False
+            with contextlib.suppress(TimeoutError, BleakError):
+                read = await self.async_refresh_state(manual=True)
+            if not read:
+                # Unanswered: what was sent is the best that is known.
+                self.values.update(sent)
 
     async def _async_remember_manual(self, expected, revisions) -> None:
         """Retain only a fully confirmed user-commanded bank."""
@@ -1673,23 +1982,14 @@ class Device:
             return False
         if not self._manual_mode_for_restore():
             return False
-        revisions = dict(self._control_readback_revision)
         if not await self._async_set_channels_now(
             snapshot,
             force=True,
             remember_manual=False,
             expected_manual_identity=identity,
             require_manual_mode=True,
+            confirm_manual=True,
         ):
-            return False
-        try:
-            confirmed = await self._async_confirm_manual(snapshot, revisions)
-        except (TimeoutError, BleakError):
-            confirmed = False
-        if not confirmed:
-            self._set_diagnostic_error(
-                "manual_restore_unconfirmed", "Manual settings write was not confirmed by readback"
-            )
             return False
         return True
 
@@ -1699,6 +1999,7 @@ class Device:
         *,
         force_power: bool = False,
         single_channel: str | None = None,
+        whole: bool = False,
     ) -> bool:
         """Send the current channel values to the controller."""
         channel_index = self.numbers().index(single_channel) if single_channel is not None else None
@@ -1712,7 +2013,6 @@ class Device:
                     self.values[channel] = old_values[channel]
 
         async def power(value: bool) -> bool:
-            revision = self._control_readback_revision["led_on_off"]
             builder = (
                 protocol.wifi_switch_packet
                 if self._uses_wifi_protocol()
@@ -1720,8 +2020,9 @@ class Device:
                 if self._uses_spp_protocol()
                 else protocol.old_switch_packet
             )
+            sent = self._mark_send()
             ok = await self._async_send_packet(builder(value))
-            if ok and self._control_readback_revision["led_on_off"] == revision:
+            if ok and self._control_readback_revision["led_on_off"] == sent["led_on_off"]:
                 self.values["led_on_off"] = value
             return ok
 
@@ -1731,11 +2032,15 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+                # The On packet can drop a report; a request for every channel is then sent whole.
+                if whole and self._state_stale():
+                    channel_index = None
             packet = (
                 protocol.wifi_single_zone_packet(channel_index, channel_values[channel_index])
                 if channel_index is not None and single_channel is not None
                 else protocol.wifi_all_zone_packet(channel_values)
             )
+            written = self._mark_send()
             ok = await self._async_send_packet(packet)
             channels_written = ok
             if ok and not any_channel_on and (force_power or self.values["led_on_off"]):
@@ -1745,11 +2050,15 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+                # The On packet can drop a report; a request for every channel is then sent whole.
+                if whole and self._state_stale():
+                    channel_index = None
             packet = (
                 protocol.spp_single_zone_packet(channel_index, channel_values[channel_index])
                 if channel_index is not None and single_channel is not None
                 else protocol.spp_all_zone_packet(channel_values)
             )
+            written = self._mark_send()
             ok = await self._async_send_packet(packet)
             channels_written = ok
             if ok and not any_channel_on and (force_power or self.values["led_on_off"]):
@@ -1761,11 +2070,26 @@ class Device:
                 if not await power(True):
                     restore_channels()
                     return False
+                # This packet carries every level; the On packet can drop a report, and the rest came from the cache.
+                if not whole and self._state_stale():
+                    restore_channels()
+                    self._set_diagnostic_error("write_failed", LOST_TRACK)
+                    return False
+            written = self._mark_send()
             ok = await self._async_send_packet(protocol.old_all_zone_packet(channel_values))
             channels_written = ok
             if ok and not any_channel_on and self.values["led_on_off"]:
                 ok = await power(False)
 
+        if channels_written:
+            # Only a report after the packet left confirms it.
+            self._level_mark = written
+            # A report from before the packet left put the levels from before it back in the cache.
+            # Only current lights are sent one channel alone.
+            one = channel_index if self._uses_wifi_protocol() or self._uses_spp_protocol() else None
+            for index, channel in enumerate(self.numbers()):
+                if one in (None, index) and self._control_readback_revision[channel] == written[channel]:
+                    self.values[channel] = channel_values[index]
         if not ok:
             # A power/mode command may already have succeeded. Never roll
             # those fields back because a later channel write failed.
@@ -1868,8 +2192,8 @@ class Device:
         return await self._async_set_switch_prepared(attr, value)
 
     async def _async_set_switch_prepared(self, attr: str, value: bool) -> bool:
-        readback_revision = self._control_readback_revision.get(attr, 0)
         effect_cleared = True
+        zeroed = False
         if (
             attr == "led_on_off"
             and not value
@@ -1881,7 +2205,15 @@ class Device:
             # The APK exits weather through manual channels. Hardware product
             # 328 confirmed zero-then-Off clears weather retained by bare Off.
             # Still attempt Off if the preceding channel write fails.
+            revisions = self._mark_send()
             effect_cleared = await self._async_send_packet(protocol.old_all_zone_packet([0] * len(self.numbers())))
+            zeroed = effect_cleared
+            if effect_cleared:
+                for channel in self.numbers():
+                    if self._control_readback_revision[channel] == revisions[channel]:
+                        self.values[channel] = 0
+        # Only a report after the switch command says what it did.
+        sent = self._mark_send()
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_switch_packet(value))
         elif self._uses_spp_protocol():
@@ -1893,17 +2225,50 @@ class Device:
             # Reconnect/verification may have supplied newer fixture state.
             # No optimistic mutation was made, so there is nothing to undo.
             return False
-        if self._control_readback_revision.get(attr, 0) == readback_revision:
+        if self._control_readback_revision.get(attr, 0) == sent.get(attr, 0):
             self.values[attr] = value
+        if zeroed:
+            await self._async_reread_levels(dict.fromkeys(self.numbers(), 0))
         if attr == "led_on_off" and not self.values[attr] and self.values.get("effect"):
             self._clear_effect_state()
         if attr == "led_on_off" and self.uses_classic_scheduled_state():
             # Retain a successful explicit power command in presentation; a
             # timer must not undo the user's off indication with the curve.
             self._scheduled_power_off = not value
+        # A nonzero bank means something else set the lamp since; that wins.
+        if attr == "led_on_off" and value and self.effect_off_mix and self._awaits_effect_off_mix():
+            ok = await self._async_restore_effect_off_mix()
         for handler in self.updates_component:
             handler()
         return ok and effect_cleared
+
+    def _on_in_manual_without_effect(self) -> bool:
+        return bool(
+            self.values.get("led_on_off") and self.values.get("mode") == "manual" and not self.values.get("effect")
+        )
+
+    def _awaits_effect_off_mix(self) -> bool:
+        """The light is on in Manual mode, dark, and runs no effect: the remembered mix can be written."""
+        return self._on_in_manual_without_effect() and not any(self._channel_values())
+
+    async def _async_restore_effect_off_mix(self) -> bool:
+        """Write the pre-effect mix after power On; staging it while off does not survive."""
+        mix = self.effect_off_mix or {}
+        revisions = self._mark_send()
+        if not await self._async_send_packet(
+            protocol.old_all_zone_packet([mix[c] for c in self.numbers()]), still_valid=self._awaits_effect_off_mix
+        ):
+            # The light reported something else meanwhile; that wins, and the mix waits for the next On.
+            return not self._awaits_effect_off_mix()
+        for channel in self.numbers():
+            if self._control_readback_revision[channel] == revisions[channel]:
+                self.values[channel] = mix[channel]
+        # Its answer to this packet can come late and be the dark state from before it.
+        await self._async_reread_levels(mix, always=True)
+        # A light that reports itself dark, off or running an effect gets the mix at the next On.
+        if self._on_in_manual_without_effect() and any(self._channel_values()):
+            self.effect_off_mix = None
+        return True
 
     @serialized_device_command
     async def async_set_daylight_saving_time(self, enabled: bool) -> bool:
@@ -1918,11 +2283,11 @@ class Device:
             )
             return False
 
-        revision = self._control_readback_revision.get("daylight_saving_time", 0)
+        sent = self._mark_send()
         if not await self._async_send_packet(protocol.wifi_dst_packet(enabled)):
             return False
 
-        if self._control_readback_revision.get("daylight_saving_time", 0) == revision:
+        if self._control_readback_revision.get("daylight_saving_time", 0) == sent.get("daylight_saving_time", 0):
             self.values["daylight_saving_time"] = enabled
         self.diagnostics["daylight_saving_time"] = self.values.get("daylight_saving_time")
         for handler in self.updates_component:
@@ -1930,7 +2295,10 @@ class Device:
         return True
 
     def _manual_preset_values(self, slot: int) -> list[int] | None:
-        """Return one complete classic preset from fixture readback."""
+        """Return one complete preset: HA storage for current lights, else fixture readback."""
+        if self.supports_stored_manual_presets():
+            bank = self._valid_bank(self._manual_presets.get(str(slot)))
+            return None if bank is None else list(bank.values())
         presets = self.values.get("native_manual_presets")
         channel_count = self._resolved_channel_count()
         if (
@@ -1943,7 +2311,7 @@ class Device:
         return [int(value) for value in presets[slot - 1]]
 
     def supports_manual_presets(self) -> bool:
-        """Return whether APK product and live transport evidence support P1-P4."""
+        """Return whether APK product and live transport evidence support lamp-resident P1-P4."""
         product = product_from_id(self.product_id)
         if product is not None and product.manual_preset_count != 4:
             return False
@@ -1958,26 +2326,41 @@ class Device:
             uuid.startswith(("facebd", "0000fff0")) for uuid in service_uuids
         )
 
+    def supports_stored_manual_presets(self) -> bool:
+        """Current lights have no lamp-resident P1-P4; the APK keeps them on the phone."""
+        if self.supports_manual_presets():
+            return False
+        product = product_from_id(self.product_id)
+        return (
+            (product is not None and product.manual_preset_count == 0)
+            or self._uses_wifi_protocol()
+            or self._uses_spp_protocol()
+        )
+
     def manual_preset_available(self, slot: int) -> bool:
-        """Return whether one classic preset has complete fixture readback."""
+        """Return whether one preset is complete and usable."""
         return 1 <= slot <= 4 and self._manual_preset_values(slot) is not None
 
     @serialized_device_command
     async def async_recall_manual_preset(self, slot: int) -> bool:
-        """Apply one fixture-resident classic P1-P4 preset as FluvalConnect does."""
+        """Apply one P1-P4 preset as FluvalConnect does."""
         if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= 4:
             self._set_diagnostic_error("invalid_manual_preset", "Manual preset slot must be between 1 and 4")
             return False
         if not await self._async_prepare_command():
             return False
-        if not self.supports_manual_presets():
-            self._set_diagnostic_error(
-                "unsupported_manual_preset",
-                "Fixture-resident manual presets are supported only by classic Fluval controllers",
-            )
+        stored = self.supports_stored_manual_presets()
+        if not stored and not self.supports_manual_presets():
+            self._set_diagnostic_error("unsupported_manual_preset", "This fixture does not support manual presets")
             return False
 
         preset = self._manual_preset_values(slot)
+        if preset is None and stored:
+            self._set_diagnostic_error(
+                "manual_preset_unavailable",
+                f"P{slot} has not been saved yet; set the channels in Manual mode and save it first",
+            )
+            return False
         if preset is None:
             await self.async_refresh_state()
             preset = self._manual_preset_values(slot)
@@ -2008,24 +2391,27 @@ class Device:
 
     @serialized_device_command
     async def async_save_manual_preset(self, slot: int) -> bool:
-        """Save the current classic channel state in fixture slot P1-P4."""
+        """Save the current channel state in slot P1-P4."""
         if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= 4:
             self._set_diagnostic_error("invalid_manual_preset", "Manual preset slot must be between 1 and 4")
             return False
         if not await self._async_prepare_command():
             return False
-        if not self.supports_manual_presets():
-            self._set_diagnostic_error(
-                "unsupported_manual_preset",
-                "Fixture-resident manual presets are supported only by classic Fluval controllers",
-            )
+        stored = self.supports_stored_manual_presets()
+        if not stored and not self.supports_manual_presets():
+            self._set_diagnostic_error("unsupported_manual_preset", "This fixture does not support manual presets")
+            return False
+        if self._state_stale():
+            self._set_diagnostic_error("write_failed", LOST_TRACK)
             return False
         if self.values.get("mode") != "manual":
             self._set_diagnostic_error(
                 "manual_preset_requires_manual_mode",
-                "Select Manual mode before saving a fixture preset",
+                "Select Manual mode before saving a preset",
             )
             return False
+        if stored:
+            return await self._async_store_manual_preset(slot)
         if not await self._async_send_packet(protocol.old_save_manual_preset_packet(slot - 1)):
             return False
 
@@ -2047,6 +2433,31 @@ class Device:
                 "last_error": None,
             }
         )
+        return True
+
+    async def _async_store_manual_preset(self, slot: int) -> bool:
+        """Keep a current light's P1-P4 bank in HA storage, from a fresh Manual report."""
+        if self._manual_presets_save is None:
+            self._set_diagnostic_error(
+                "manual_presets_unreadable", "The saved presets could not be read. Restart Home Assistant and try again"
+            )
+            return False
+        fresh = await self.async_refresh_state(manual=True, effect=bool(self.effect_list()))
+        # During an effect the channel values are not the user's mix, and the
+        # pre-effect mix is unknown after a restart, so refuse rather than guess.
+        if self.values.get("effect"):
+            self._set_diagnostic_error(
+                "manual_preset_effect_running", "Stop the running effect before saving a manual preset"
+            )
+            return False
+        if not fresh:
+            self._set_diagnostic_error("manual_channels_unavailable", "Unable to read current Manual channels")
+            return False
+        self._manual_presets[str(slot)] = self.stored_bank(self._channel_snapshot())
+        await self._manual_presets_save(dict(self._manual_presets))
+        self.diagnostics.update({"status": "manual_preset_saved", "manual_preset_slot": slot, "last_error": None})
+        for handler in self.updates_component:
+            handler()
         return True
 
     @serialized_device_command
@@ -2077,7 +2488,7 @@ class Device:
             return False
 
         previous_mode = self.values.get(attr)
-        readback_revision = self._control_readback_revision[attr]
+        sent = self._mark_send()
         if self._uses_wifi_protocol():
             ok = await self._async_send_packet(protocol.wifi_mode_packet(MODE_TO_CODE[option]))
         elif self._uses_spp_protocol():
@@ -2088,33 +2499,35 @@ class Device:
         if ok:
             # Preserve readback received during reconnect or verification;
             # only commit our requested mode once the write succeeds.
-            if self._control_readback_revision[attr] == readback_revision:
+            if self._control_readback_revision[attr] == sent[attr]:
                 self.values[attr] = option
             self._scheduled_power_off = False
             if not self._uses_wifi_protocol() and not self._uses_spp_protocol():
                 # Read the selected mode's complete packet, including weather
                 # windows. Never reuse an inactive mode's older forecast.
                 self._reported_schedule_points.clear()
-                self.values["native_effect_schedule"] = []
+                self.values["native_effect_schedule"] = None
                 self.diagnostics["native_schedule_protocol"] = "classic"
                 await self._async_read_schedule_projection("classic")
                 if (
                     previous_mode != option
                     and self.values.get(attr) == previous_mode
-                    and self._control_readback_revision[attr] > readback_revision
+                    and self._control_readback_revision[attr] > sent[attr]
                 ):
-                    # One retry only when fresh readback confirms the old mode.
-                    readback_revision = self._control_readback_revision[attr]
+                    # A real first-generation light (307) took no notice of about one packet in
+                    # eight and reported its old mode: send the packet once more.
+                    sent = self._mark_send()
                     ok = await self._async_send_packet(protocol.old_mode_packet(MODE_TO_CODE[option]))
                     if ok:
-                        if self._control_readback_revision[attr] == readback_revision:
+                        if self._control_readback_revision[attr] == sent[attr]:
                             self.values[attr] = option
+                        self._reported_schedule_points.clear()
+                        self.values["native_effect_schedule"] = None
                         await self._async_read_schedule_projection("classic")
-                        ok = self.values.get(attr) == option
-                    if not ok:
-                        self._set_diagnostic_error("mode_unconfirmed", "The fixture did not confirm the selected mode")
                 if self.values.get(attr) != option:
                     ok = False
+                if not ok:
+                    self._set_diagnostic_error("mode_unconfirmed", "The fixture did not confirm the selected mode")
             else:
                 for handler in self.updates_component:
                     handler()
@@ -2151,10 +2564,10 @@ class Device:
         """The lamp keeps local time, so a summer/winter change makes it wrong."""
         return self._clock_synced and self._clock_sync_offset not in (None, self._local_now().utcoffset())
 
-    def _schedule_clock_resync(self) -> None:
+    def _schedule_clock_resync(self, *, offset_reported: bool = False) -> None:
         """Called from periodic paths of a live link; never opens a connection."""
         task = self._clock_resync_task
-        if self.connected and self._clock_resync_due() and (task is None or task.done()):
+        if self.connected and (offset_reported or self._clock_resync_due()) and (task is None or task.done()):
             self._clock_resync_task = asyncio.create_task(self._async_resync_clock())
 
     async def _async_resync_clock(self) -> None:
@@ -2162,6 +2575,8 @@ class Device:
         async with self.command_transaction(supersede_transition=False):
             if self.connected and self._clock_resync_due():
                 await self._async_sync_clock_now(force=True)
+            elif self.connected and self._offset_awaited:
+                await self._async_send_offset()
 
     async def _async_sync_clock_now(self, *, force: bool) -> bool:
         """Sync inside an active command transaction."""
@@ -2187,12 +2602,16 @@ class Device:
 
             try:
                 # A failed MQTT read ends that connection; the next one syncs again.
-                if not await self.client.request_state() and self.conn_info.get("transport") == "local_mqtt":
-                    return False
+                if self.conn_info.get("transport") == "local_mqtt":
+                    if not await self.client.request_state():
+                        return False
+                else:
+                    await self.client.request_state()
             except (TimeoutError, BleakError) as err:
                 _LOGGER.debug("Unable to read Fluval state during clock sync", exc_info=err)
 
-            return await self._async_finish_clock_sync(self.client.observed_state)
+            # A lost connection clears the mark: the time went to a connection that is gone.
+            return self._clock_sync_started and await self._async_finish_clock_sync(self.client.observed_state)
 
     async def _async_send_clock_command(self) -> bool:
         """Send only the fixture clock command used before the APK state read."""
@@ -2208,13 +2627,26 @@ class Device:
             packet = protocol.old_clock_packet(now)
         return await self._async_send_packet(packet, verify=False)
 
+    async def _async_send_offset(self) -> bool:
+        self._offset_awaited = not await self._async_send_packet(
+            protocol.wifi_timezone_packet(self._local_now()), verify=False
+        )
+        if self._offset_awaited:
+            self._set_diagnostic_error("clock_sync_failed", "Unable to sync lamp timezone")
+        return not self._offset_awaited
+
     async def _async_finish_clock_sync(self, state: dict[int, object]) -> bool:
         """Apply the APK's FACEBD timezone follow-up and record completion."""
-        if self._uses_wifi_protocol() and protocol.WIFI_TZ_OFFSET_KEY in state:
-            if not await self._async_send_packet(protocol.wifi_timezone_packet(self._local_now()), verify=False):
-                self._set_diagnostic_error("clock_sync_failed", "Unable to sync lamp timezone")
+        losses = self.connection_losses
+        if self._uses_wifi_protocol():
+            # A split reply can bring the offset key later; _decode_wifi_update then sends the timezone.
+            self._offset_awaited = not self._offset_reported and protocol.WIFI_TZ_OFFSET_KEY not in state
+            if not self._offset_awaited and not await self._async_send_offset():
                 return False
 
+        if losses != self.connection_losses:
+            # The connection the time went to was lost meanwhile; the next one gets the clock again.
+            return False
         self._clock_synced = True
         self._clock_sync_started = False
         # Retain the offset actually sent. The local offset can change while
@@ -2265,6 +2697,11 @@ class Device:
             return False
         client = self.client
         mode_revision = self._control_readback_revision["mode"]
+
+        def mark() -> None:
+            nonlocal mode_revision
+            mode_revision = self._control_readback_revision["mode"]
+
         ok = (
             await client.ensure_connected(classic_power_only=True)
             if classic_power_only and self._active_time >= 0 and isinstance(client, Client)
@@ -2279,21 +2716,62 @@ class Device:
             try:
                 ok = bool(
                     await client.request_state(
-                        state_validator=lambda _state: self._control_readback_revision["mode"] > mode_revision
+                        state_validator=lambda _state: self._control_readback_revision["mode"] > mode_revision,
+                        before_read=mark,
                     )
                 )
             except (TimeoutError, BleakError):
                 ok = False
             if not ok:
                 self._set_diagnostic_error("state_read_failed", "Unable to read current fixture mode")
+        if ok and self._preview_stop_owed and not await self._async_send_preview_stop(DAY_MINUTES - 1):
+            _LOGGER.warning("%s did not take the preview stop; the next command sends it again", self.name)
         return ok
 
-    async def _async_send_packet(self, packet: bytes, *, verify: bool = True) -> bool:
-        """Send one already-built command packet to the controller."""
+    def _state_current(self) -> bool:
+        """False when a check of what the light reported does not hold: not read on this connection, or a report dropped."""
+        return bool(getattr(self.client, "state_current", True))
+
+    def _state_stale(self) -> bool:
+        """A report was dropped and no read brought the whole state since: the cache may be behind the light."""
+        return getattr(self.client, "state_stale", False) is True
+
+    def _report_counts(self) -> dict[str, int]:
+        return {
+            **self._control_readback_revision,
+            "effect": self._effect_readback_revision,
+            "losses": self.connection_losses,
+            "whole": self._whole_manual_reports,
+        }
+
+    def _mark_send(self) -> dict[str, int]:
+        """Count the light's reports so far, for the packet sent next.
+
+        The counts are brought up to date when that packet leaves: a report that came while it
+        waited for its turn does not say what the packet did.
+        """
+        self._send_mark = self._report_counts()
+        return self._send_mark
+
+    async def _async_send_packet(
+        self, packet: bytes, *, verify: bool = True, still_valid: Callable[[], bool] | None = None
+    ) -> bool:
+        """Send one already-built command packet, unless still_valid says no right before it leaves."""
+        mark, self._send_mark = self._send_mark, None
         if not await self._async_ensure_client() or self.client is None:
             _LOGGER.warning("Cannot send Fluval state before BLE device is available")
             return False
         client = self.client
+        lost = False
+
+        def leaving() -> bool:
+            nonlocal lost
+            if mark is not None:
+                mark.update(self._report_counts())
+            if still_valid is None:
+                return True
+            lost = not self._state_current()
+            return not lost and still_valid()
 
         _LOGGER.debug(
             "Sending Fluval packet via %s (facebd=%s raw=%s): %s",
@@ -2303,7 +2781,9 @@ class Device:
             packet.hex(),
         )
         expected_state = self._expected_state_for_packet(packet)
-        if not await client.send_now(packet, expected_state=expected_state, verify=verify):
+        if not await client.send_now(packet, expected_state=expected_state, verify=verify, still_valid=leaving):
+            if lost:
+                client.last_error = LOST_TRACK
             self._set_diagnostic_error(
                 "write_failed",
                 client.last_error or "BLE write failed",
@@ -2377,10 +2857,22 @@ class Device:
         expected = {key: value for key, value in decoded.items() if key in supported_keys}
         return expected or None
 
-    async def async_refresh_state(self, *, schedule: str | None = None, manual: bool = False) -> bool:
-        """Resolve the controller and request its current state."""
-        async with self.command_transaction(supersede_transition=False):
-            return await self._async_refresh_state(schedule=schedule, manual=manual)
+    async def async_refresh_state(
+        self,
+        *,
+        schedule: str | None = None,
+        modes: tuple[str, ...] = (),
+        manual: bool = False,
+        effect: bool = False,
+    ) -> bool:
+        """Resolve the controller and request its current state.
+
+        With modes, a light in any other mode answers without its schedule. manual waits for
+        the mode and every channel, effect also for the effect status.
+        """
+        # Reading must not stop a preview.
+        async with self.command_transaction(supersede_transition=False, stop_preview=False):
+            return await self._async_refresh_state(schedule, modes, manual, effect)
 
     async def async_background_refresh_loop(self, interval: int) -> None:
         """Poll independently of keep-alive, with jitter and failure backoff."""
@@ -2398,6 +2890,8 @@ class Device:
             or self._command_transaction_lock.locked()
             or self._queued_transactions
             or self._transition_tasks
+            or self.preview_running
+            or self._preview_stop_owed
             or self._background_refresh_task is not None
             or (not self.connected and self._bluetooth_presence() is False)
             or (self._last_mode_report is not None and monotonic() - self._last_mode_report < max_age)
@@ -2433,9 +2927,15 @@ class Device:
         """Use existing native reads without changing mode, power or channels."""
         # Foreground work can arrive after the poll task is created but before
         # it runs. Yield without making it wait for a read that hasn't started.
-        if self._queued_transactions or self._command_transaction_lock.locked() or self._transition_tasks:
+        if (
+            self._queued_transactions
+            or self._command_transaction_lock.locked()
+            or self._transition_tasks
+            or self.preview_running
+            or self._preview_stop_owed
+        ):
             return None
-        async with self.command_transaction(supersede_transition=False):
+        async with self.command_transaction(supersede_transition=False, stop_preview=False):
             client = self.client
             if client is None:
                 return False
@@ -2451,8 +2951,14 @@ class Device:
                     # Reconnection already reads state. Do not immediately
                     # repeat that read or add work to the foreground path.
                     if self._control_readback_revision["mode"] == revision:
+
+                        def mark() -> None:
+                            nonlocal revision
+                            revision = self._control_readback_revision["mode"]
+
                         await client.request_state(
-                            state_validator=lambda _state: self._control_readback_revision["mode"] > revision
+                            state_validator=lambda _state: self._control_readback_revision["mode"] > revision,
+                            before_read=mark,
                         )
                     complete = self._control_readback_revision["mode"] > revision
                 return complete
@@ -2490,7 +2996,9 @@ class Device:
         self._last_mode_report = monotonic()
         self.diagnostics["mode_reported_at"] = datetime.now(UTC).isoformat()
 
-    async def _async_refresh_state(self, *, schedule: str | None, manual: bool) -> bool:
+    async def _async_refresh_state(
+        self, schedule: str | None, modes: tuple[str, ...], manual: bool, effect: bool
+    ) -> bool:
         if not await self._async_ensure_client() or self.client is None:
             return False
         client = self.client
@@ -2498,26 +3006,40 @@ class Device:
         if not await client.ensure_connected():
             return False
 
-        schedule_revisions = dict(self._schedule_revisions)
-        revisions = dict(self._control_readback_revision)
+        schedule_revisions, revisions, effect_revision = {}, {}, 0
+
+        def mark() -> None:
+            nonlocal schedule_revisions, revisions, effect_revision
+            schedule_revisions = dict(self._schedule_revisions)
+            revisions = dict(self._control_readback_revision)
+            effect_revision = self._effect_readback_revision
+
+        mark()
         try:
             if manual:
-                return bool(
-                    await client.request_state(state_validator=lambda _state: self._fresh_manual_bank(revisions))
-                )
+
+                def manual_read(_state: dict[int, object]) -> bool:
+                    return self._fresh_manual_bank(revisions) and (
+                        not effect or self._effect_readback_revision > effect_revision
+                    )
+
+                return bool(await client.request_state(state_validator=manual_read, before_read=mark))
             if schedule:
 
                 def schedule_read(state: dict[int, object]) -> bool:
+                    # Callers decide on the mode, so it must be as fresh as the schedule.
+                    if self._control_readback_revision["mode"] <= revisions["mode"]:
+                        return False
+                    if modes and self.values.get("mode") not in modes:
+                        return True
                     target: str | None = schedule
-                    if target == "active":
-                        if self._control_readback_revision["mode"] <= revisions["mode"]:
-                            return False
+                    if schedule == "active":
                         target = {
                             "automatic": "native_auto_schedule",
                             "professional": "native_pro_schedule",
                         }.get(str(self.values.get("mode")))
                     if target is None:
-                        return schedule == "active" and self.values.get("mode") == "manual"
+                        return self.values.get("mode") == "manual"
                     if self._schedule_revisions.get(target, 0) > schedule_revisions.get(target, 0):
                         return True
                     if not client.raw_facebd:
@@ -2540,7 +3062,7 @@ class Device:
                         handler()
                     return True
 
-                return bool(await client.request_state(state_validator=schedule_read))
+                return bool(await client.request_state(state_validator=schedule_read, before_read=mark))
             return bool(await client.request_state())
         except (TimeoutError, BleakError) as err:
             _LOGGER.debug("Unable to refresh Fluval state", exc_info=err)
@@ -2776,6 +3298,16 @@ class Device:
         return False
 
     def decode_update_packet(self, data: bytes | bytearray) -> bool:
+        """Apply one report from the light; one that brings Manual mode and every level is counted as a whole bank."""
+        before = dict(self._control_readback_revision)
+        updated = self._decode_update_packet(data)
+        if self.values.get("mode") == "manual" and all(
+            self._control_readback_revision[key] > before[key] for key in ("mode", *self.numbers())
+        ):
+            self._whole_manual_reports += 1
+        return updated
+
+    def _decode_update_packet(self, data: bytes | bytearray) -> bool:
         """Decode the received Fluval packet and sort into values."""
         if data and data[0] == protocol.SPP_STATUS_HEADER:
             try:
@@ -2807,16 +3339,19 @@ class Device:
 
         mode = int(decoded["mode"])
         body = decoded["body"]
+        static_mix = None
         if self.values.get("mode") != MODES[mode]:
             self._scheduled_power_off = False
-        self.values["mode"] = MODES[mode]
+        elif MODES[mode] == "manual" and not self.values.get("effect") and any(self._channel_values()):
+            static_mix = self._channel_snapshot()
+        self.values["mode"] = self._classic_reported_mode = MODES[mode]
         self._control_readback_revision["mode"] += 1
         self._record_mode_report()
         self.diagnostics["native_schedule_protocol"] = "classic"
         # A classic packet describes just one mode. Keep its schedule and
         # effect windows together; inactive-mode forecasts are not reusable.
         self._reported_schedule_points.clear()
-        self.values["native_effect_schedule"] = []
+        self.values["native_effect_schedule"] = None
 
         if self.values["mode"] == "manual":
             self.values["led_on_off"] = bool(decoded["power"])
@@ -2839,8 +3374,16 @@ class Device:
                 self.values[f"channel_{index + 1}"] = max(0, min(100, round(raw / 10)))
             for index in range(len(channels), 5):
                 self.values[f"channel_{index + 1}"] = 0
+            # A lit mix without an effect is newer than any mix remembered for one.
+            if not decoded["effect_id"] and decoded["power"] and any(channels):
+                self._effect_restore_channels = self.effect_off_mix = None
+            elif not self.effect_off_mix:
+                self._keep_effect_mix(static_mix)  # an effect started in the app
         elif self.values["mode"] == "automatic":
             auto_schedule = protocol.decode_old_auto_schedule(body, channel_count=channel_count)
+            if auto_schedule is None:
+                # Stored on the light but not readable here: what was read before no longer holds.
+                self.values["native_auto_schedule"] = self.diagnostics["native_auto_schedule"] = None
             self._record_native_schedule_readback(protocol_name="classic", auto=auto_schedule)
             self._record_native_effect_schedule_readback(
                 protocol_name="classic",
@@ -2848,6 +3391,8 @@ class Device:
             )
         elif self.values["mode"] == "professional":
             pro_schedule = protocol.decode_old_pro_schedule(body, channel_count=channel_count)
+            if pro_schedule is None:
+                self.values["native_pro_schedule"] = self.diagnostics["native_pro_schedule"] = None
             self._record_native_schedule_readback(protocol_name="classic", professional=pro_schedule)
             self._record_native_effect_schedule_readback(
                 protocol_name="classic",
@@ -2874,6 +3419,11 @@ class Device:
         updated = False
         if protocol.WIFI_FIRMWARE_VERSION_KEY in data:
             updated = self._store_firmware_version(data[protocol.WIFI_FIRMWARE_VERSION_KEY]) or updated
+
+        if protocol.WIFI_TZ_OFFSET_KEY in data:
+            self._offset_reported = True
+            if self._offset_awaited:
+                self._schedule_clock_resync(offset_reported=True)
 
         if protocol.WIFI_MODE_KEY in data:
             mode = data[protocol.WIFI_MODE_KEY]
@@ -2942,12 +3492,18 @@ class Device:
                 )
                 or updated
             )
+            for name, fields, decode in (
+                ("native_auto_schedule", protocol.WIFI_AUTO_KEYS, protocol.decode_wifi_auto_schedule),
+                ("native_pro_schedule", protocol.WIFI_PRO_KEYS, protocol.decode_wifi_pro_schedule),
+            ):
+                updated = self._merge_schedule_fields(data, name, fields, decode) or updated
+            if isinstance(record := data.get(protocol.WIFI_SCHEDULED_EFFECT_KEY), bytes):
+                self.effect_record = record
+            effect_schedule = protocol.decode_wifi_effect_schedule(data)
+            if effect_schedule is None and protocol.WIFI_SCHEDULED_EFFECT_KEY in data:
+                updated = self._forget_effect_schedule() or updated
             updated = (
-                self._record_native_effect_schedule_readback(
-                    protocol_name="facebd",
-                    windows=protocol.decode_wifi_effect_schedule(data),
-                )
-                or updated
+                self._record_native_effect_schedule_readback(protocol_name="facebd", windows=effect_schedule) or updated
             )
 
         if updated:
@@ -3009,6 +3565,11 @@ class Device:
             professional=pro_schedule,
         ):
             updated = True
+        for name, fields, decode in (
+            ("native_auto_schedule", protocol.SPP_AUTO_KEYS, protocol.decode_spp_auto_schedule),
+            ("native_pro_schedule", (protocol.SPP_PRO_SCHEDULE_KEY,), protocol.decode_spp_pro_schedule),
+        ):
+            updated = self._merge_schedule_fields(data, name, fields, decode) or updated
         if auto_schedule is not None and self.uses_plant_spectrum():
             self.diagnostics["plant_pro_auto_schedule"] = auto_schedule
         if pro_schedule is not None and self.uses_plant_spectrum():
@@ -3019,6 +3580,8 @@ class Device:
             data,
             maximum_effect_id=product.native_effect_count if product is not None else 4,
         )
+        if effect_schedule is None and protocol.SPP_EFFECT_SCHEDULE_KEY in data:
+            updated = self._forget_effect_schedule() or updated
         if self._record_native_effect_schedule_readback(
             protocol_name="spp",
             windows=effect_schedule,

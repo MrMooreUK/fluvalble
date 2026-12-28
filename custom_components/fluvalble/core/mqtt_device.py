@@ -33,8 +33,10 @@ class MqttDevice(Device):
         if connected:
             self.touch_seen(notify=False)
         else:
+            self.connection_losses += 1
             self._clock_synced = False
             self._clock_sync_started = False
+            self._offset_reported = self._offset_awaited = False
         for handler in self.updates_connect:
             handler()
         for handler in self.updates_component:

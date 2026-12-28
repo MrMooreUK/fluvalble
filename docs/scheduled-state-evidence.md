@@ -23,7 +23,7 @@ sensor.
 ## Implementation boundaries
 
 - The forecast uses immutable copies of fixture readback, separate from manual
-  channel values. Schedule editing and previews belong in Fluval Connect.
+  channel values. Schedule writing and previews are separate, explicit actions.
 - Whole-percent rounding is not used to decide on/off. A positive tenth-percent
   output still indicates on.
 - A 30-second HA entity callback updates presentation only. HA's entity removal

@@ -70,7 +70,7 @@ set_channels:
 
 recall_manual_preset:
   name: Recall manual preset
-  description: Apply one fixture-resident P1-P4 preset on a supported first-generation Fluval light. The light must be on and its presets must have been read successfully.
+  description: Apply one P1-P4 preset. The light must be on and the slot must hold a preset. First-generation lights keep presets in the lamp; newer lights keep them in Home Assistant.
   fields:
     device_id:
       name: Light
@@ -81,7 +81,7 @@ recall_manual_preset:
           integration: fluvalble
     slot:
       name: Preset slot
-      description: Fixture-resident manual preset P1 through P4.
+      description: Manual preset P1 through P4.
       required: true
       selector:
         number:
@@ -92,7 +92,7 @@ recall_manual_preset:
 
 save_manual_preset:
   name: Save manual preset
-  description: Save the current channel levels in fixture slot P1-P4 on a supported first-generation Fluval light.
+  description: Save the current channel levels as preset P1-P4 while in Manual mode. First-generation lights store it in the lamp; newer lights store it in Home Assistant.
   fields:
     device_id:
       name: Light
@@ -103,7 +103,7 @@ save_manual_preset:
           integration: fluvalble
     slot:
       name: Preset slot
-      description: Fixture-resident manual preset P1 through P4.
+      description: Manual preset P1 through P4.
       required: true
       selector:
         number:
@@ -111,3 +111,127 @@ save_manual_preset:
           max: 4
           step: 1
           mode: box
+
+preview_native_schedule:
+  name: Preview the light's schedule
+  description: The light shows its stored Auto or Professional day in about 43 seconds, then carries on. It must be in Automatic or Professional mode. Any other command stops the preview. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light to preview.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+
+stop_preview:
+  name: Stop preview
+  description: Stop a running schedule preview. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose preview should stop.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+
+set_native_auto_schedule:
+  name: Set the light's Auto schedule
+  description: Replace the whole Auto schedule stored on the light. Select Automatic mode first. Needs an administrator. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose Auto schedule should be replaced.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+    schedule:
+      name: Auto schedule
+      description: Times in quotes, ramps in minutes (0-240) and a day and night level (0-100) for each channel of your light. The sunset ramp ends at the sunset time. Leave out sleep to switch the night shutoff off.
+      required: true
+      example:
+        sunrise: "08:00"
+        sunrise_ramp: 60
+        sunset: "20:00"
+        sunset_ramp: 60
+        sleep: "23:00"
+        day:
+          channel_1: 80
+          channel_2: 70
+          channel_3: 60
+          channel_4: 50
+        night:
+          channel_1: 0
+          channel_2: 5
+          channel_3: 0
+          channel_4: 0
+      selector:
+        object:
+
+set_native_pro_schedule:
+  name: Set the light's Professional schedule
+  description: Replace all Professional timepoints stored on the light. Select Professional mode first. Needs an administrator. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose Professional schedule should be replaced.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+    points:
+      name: Timepoints
+      description: 4 to 12 timepoints (at most 10 on first-generation lights), each with a time in quotes and a level (0-100) for each channel of your light.
+      required: true
+      example:
+        - time: "08:00"
+          channel_1: 0
+          channel_2: 0
+          channel_3: 0
+          channel_4: 0
+        - time: "12:00"
+          channel_1: 80
+          channel_2: 70
+          channel_3: 60
+          channel_4: 50
+        - time: "20:00"
+          channel_1: 20
+          channel_2: 20
+          channel_3: 10
+          channel_4: 10
+        - time: "22:00"
+          channel_1: 0
+          channel_2: 0
+          channel_3: 0
+          channel_4: 0
+      selector:
+        object:
+
+set_native_effect_schedule:
+  name: Set the light's timed effects
+  description: Replace all timed effects stored on the light. Select Automatic or Professional mode first. Needs an administrator. Experimental, not yet tried on a light.
+  fields:
+    device_id:
+      name: Light
+      description: Fluval light whose timed effects should be replaced.
+      required: true
+      selector:
+        device:
+          integration: fluvalble
+    windows:
+      name: Timed effects
+      description: Each needs start and end in quotes, an effect from the light's effect list and at least one weekday; enabled is optional. A weekday fits in one timed effect only. Some lights store seven, others one. An empty list removes them all, or switches the effect off on lights that store one.
+      required: true
+      example:
+        - start: "12:00"
+          end: "12:10"
+          effect: Sun and lightning
+          weekdays:
+            - monday
+            - wednesday
+            - friday
+          enabled: true
+      selector:
+        object:

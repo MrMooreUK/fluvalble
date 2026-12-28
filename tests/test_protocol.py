@@ -540,6 +540,9 @@ def test_classic_schedule_readback_distinguishes_sleep_from_effect_slot():
     windows = protocol.decode_old_effect_schedule(base + effect, channel_count=4)
 
     assert auto["sleep"] is None
+    for without_slot in (base, base + bytes((0, 22, 0)), bytes((2, 1, 8, 0)) + day):
+        assert protocol.decode_old_effect_schedule(without_slot, channel_count=4) == []
+    assert protocol.decode_old_effect_schedule(base + bytes(4), channel_count=4) is None
     assert windows == [
         {
             "enabled": True,

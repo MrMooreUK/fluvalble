@@ -65,7 +65,10 @@ It makes no mode, power, channel or schedule writes; normal clock synchronizatio
 can occur when opening a session. The keep-alive interval remains independent.
 
 Polls skip active commands and entire fades, including pauses between fade
-steps. A foreground command lets an already-running warm read drain for up to
+steps. They also skip running previews and pending preview stops.
+The query boundary is refreshed if an older split frame completes during
+a read, so that frame cannot satisfy a fresh mode query.
+A foreground command lets an already-running warm read drain for up to
 0.75 seconds, reusing its connection on success instead of disconnecting and
 reconnecting. This handoff grace does not shorten an uncontended background
 read's normal budget. A cold connection attempt, or a warm read that exceeds

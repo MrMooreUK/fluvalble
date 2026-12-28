@@ -3,9 +3,10 @@
 import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.fluvalble.core import protocol
 from custom_components.fluvalble.core.device import Device
@@ -30,10 +31,10 @@ def saved(device, levels):
     }
 
 
-def report(device, transport, levels, mode=0):
+def report(device, transport, levels, mode=0, effect=0, power=True):
     if transport == "classic":
         body = (
-            bytes([mode, 1, 0])
+            bytes([mode, power, effect])
             + b"".join((value * 10).to_bytes(2, "little") for value in levels)
             + bytes(len(levels) * 4)
         )
@@ -42,7 +43,8 @@ def report(device, transport, levels, mode=0):
         keys = protocol.SPP_CHANNEL_KEYS if transport == "spp" else protocol.WIFI_CHANNEL_KEYS
         fields = {
             1 if transport == "spp" else 103: mode,
-            2 if transport == "spp" else 104: True,
+            2 if transport == "spp" else 104: power,
+            14 if transport == "spp" else 109: effect,
             **dict(zip(keys, levels)),
         }
         packet = protocol.cbor_map(fields)
@@ -134,7 +136,7 @@ def test_unverified_write_requires_fresh_complete_report_before_saving():
         device.configure_manual_settings(None, persist)
         device._async_send_packet = AsyncMock(return_value=True)
 
-        async def refresh():
+        async def refresh(**_):
             report(device, "spp", [45] * 5)
             return True
 
@@ -280,17 +282,27 @@ def test_transition_remembers_only_confirmed_final_bank(fail_final):
     asyncio.run(run())
 
 
-def test_storage_load_failure_does_not_prevent_integration_setup():
+@pytest.mark.parametrize("error", [OSError, HomeAssistantError])
+def test_storage_load_failure_does_not_prevent_integration_setup(error):
     from custom_components.fluvalble.manual_settings import async_manual_settings_storage
 
     async def run():
-        store = SimpleNamespace(async_load=AsyncMock(side_effect=OSError("unreadable")), async_save=AsyncMock())
+        store = SimpleNamespace(async_load=AsyncMock(side_effect=error("unreadable")), async_delay_save=MagicMock())
         with patch("custom_components.fluvalble.manual_settings.Store", return_value=store):
             attach = await async_manual_settings_storage(None, SimpleNamespace(entry_id="one"))
         device = make_device()
         attach(device)
         assert not device.has_last_manual_settings()
         device._async_prepare_command.assert_not_awaited()
+
+        # Saving would replace the banks that could not be read.
+        report(device, "spp", [35] * 5)
+        _manual_report_on_refresh(device, "spp")
+        device._async_send_packet = AsyncMock(return_value=True)
+        assert await device.async_set_channels(dict(zip(device.numbers(), [35] * 5)), force=True)
+        assert not await device.async_save_manual_preset(2)
+        assert "could not be read" in device.diagnostics["last_error"]
+        store.async_delay_save.assert_not_called()
 
     asyncio.run(run())
 
@@ -640,5 +652,267 @@ def test_restore_refusal_message_wins_over_stale_ble_client_error():
         with pytest.raises(HomeAssistantError) as err:
             await button.async_press()
         assert str(err.value) == "connect failed: TimeoutError: stale"
+
+    asyncio.run(run())
+
+
+def _manual_report_on_refresh(device, transport, effect=0):
+    async def refresh(**kwargs):
+        report(device, transport, [device.values[c] for c in device.numbers()], effect=effect)
+        return True
+
+    device.async_refresh_state = AsyncMock(side_effect=refresh)
+
+
+@pytest.mark.parametrize(("product", "transport"), [(328, "classic"), (305, "classic"), (532, "facebd"), (545, "spp")])
+def test_save_change_recall_manual_preset_sends_saved_channels(product, transport):
+    async def run():
+        device = make_device(product, transport)
+        count = len(device.numbers())
+        saved_levels = [15 + i * 10 for i in range(count)]
+        report(device, transport, saved_levels)
+        if transport == "classic":
+            device.values["native_manual_presets"] = [[0] * count] * 4
+        _manual_report_on_refresh(device, transport)
+        device._async_send_packet = AsyncMock(return_value=True)
+        if transport != "classic":
+            device.configure_manual_settings(None, AsyncMock(), AsyncMock())
+
+        assert await device.async_save_manual_preset(2)
+        # Only classic lamps have preset memory to write.
+        assert [c.args[0] for c in device._async_send_packet.await_args_list] == (
+            [protocol.old_save_manual_preset_packet(1)] if transport == "classic" else []
+        )
+        assert await device.async_set_channels(dict(zip(device.numbers(), [90] * count)))
+        assert await device.async_recall_manual_preset(2)
+        builder = {
+            "classic": protocol.old_all_zone_packet,
+            "facebd": protocol.wifi_all_zone_packet,
+            "spp": protocol.spp_all_zone_packet,
+        }[transport]
+        assert device._async_send_packet.await_args.args[0] == builder(saved_levels)
+
+    asyncio.run(run())
+
+
+def test_unsaved_current_preset_is_unavailable_and_refused():
+    from custom_components.fluvalble.scene import create_entities
+
+    async def run():
+        device = make_device()
+        device.client = SimpleNamespace(spp_transport=True, command_write_uuid=None, last_error=None)
+        device._async_send_packet = AsyncMock()
+        scenes = create_entities(device)
+        assert [s.attr for s in scenes] == [f"manual_preset_{slot}" for slot in range(1, 5)]
+        assert not any(s._attr_available for s in scenes)
+        assert not await device.async_recall_manual_preset(1)
+        assert "has not been saved" in device.diagnostics["last_error"]
+        device._async_send_packet.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_current_preset_save_is_refused_while_an_effect_runs():
+    async def run():
+        device = make_device()
+        report(device, "spp", [30] * 5)
+        _manual_report_on_refresh(device, "spp", effect=1)
+        persist = AsyncMock()
+        device.configure_manual_settings(None, AsyncMock(), persist)
+        assert not await device.async_save_manual_preset(1)
+        assert device.diagnostics["status"] == "manual_preset_effect_running"
+        persist.assert_not_awaited()
+        assert not device.manual_preset_available(1)
+
+    asyncio.run(run())
+
+
+def fake_store(disk):
+    class Store:
+        def __init__(self, hass, version, key):
+            self.key = key
+
+        async def async_load(self):
+            return deepcopy(disk.get(self.key))
+
+        def async_delay_save(self, data_func, delay):
+            disk[self.key] = deepcopy(data_func())
+
+        async def async_remove(self):
+            disk.pop(self.key, None)
+
+    return Store
+
+
+def test_current_preset_and_last_manual_bank_share_storage_without_loss():
+    from custom_components.fluvalble.manual_settings import async_manual_settings_storage, async_remove_manual_settings
+
+    async def run():
+        disk = {}
+        entry = SimpleNamespace(entry_id="one")
+
+        async def reload():
+            device = make_device()
+            (await async_manual_settings_storage(None, entry))(device)
+            _manual_report_on_refresh(device, "spp")
+            return device
+
+        with patch("custom_components.fluvalble.manual_settings.Store", fake_store(disk)):
+            # A file written before presets existed still loads.
+            disk["fluvalble.one.manual_settings"] = saved(make_device(), [35] * 5)
+            device = await reload()
+            assert device.has_last_manual_settings()
+            assert not device.manual_preset_available(1)
+            report(device, "spp", [60] * 5)
+            assert await device.async_save_manual_preset(1)
+
+            device = await reload()
+            assert device._last_manual_settings == dict.fromkeys(device.numbers(), 35)
+            assert device._manual_preset_values(1) == [60] * 5
+            await device._manual_settings_save(dict.fromkeys(device.numbers(), 45))
+
+            device = await reload()
+            assert device._last_manual_settings == dict.fromkeys(device.numbers(), 45)
+            assert device._manual_preset_values(1) == [60] * 5
+
+            for key, wrong in (("mac", "11:22:33:44:55:66"), ("product_id", 532), ("levels", [60] * 4)):
+                disk["fluvalble.one.manual_settings"]["presets"]["2"] = {**saved(device, [60] * 5), key: wrong}
+                assert not (await reload()).manual_preset_available(2)
+
+            await async_remove_manual_settings(None, entry)
+            assert disk == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("restart", ["after_off", "during_the_effect"])
+def test_the_mix_from_before_a_classic_effect_survives_a_restart(restart):
+    """The light clears its own Manual bank, so plain On would light it with a fallback colour."""
+    from custom_components.fluvalble.light import FluvalLight
+
+    async def run():
+        disk = {}
+        entry = SimpleNamespace(entry_id="one")
+
+        async def start(levels, effect):
+            manual_settings._STORES.clear()
+            device = make_device(328, "classic")
+            device.client = SimpleNamespace(command_write_uuid=None, last_error=None)
+            # The first advertisement after a start does not say yet what the light supports.
+            assert not device.supports_classic_effects()
+            (await manual_settings.async_manual_settings_storage(None, entry))(device)
+            device.packets = []
+            device._async_send_packet = AsyncMock(
+                side_effect=lambda packet, *, still_valid=None: (
+                    (still_valid is None or still_valid()) and not device.packets.append(packet)
+                )
+            )
+            device.async_try_classic_power_on = AsyncMock(return_value=None)
+            for handler in device.updates_component:
+                handler()
+            device.client.command_write_uuid = "00001001-0000-1000-8000-00805f9b34fb"
+            report(device, "classic", levels, effect=effect)
+            return device, FluvalLight(device, "light")
+
+        with patch("custom_components.fluvalble.manual_settings.Store", fake_store(disk)):
+            device, light = await start([20, 40, 60, 80], 0)
+            assert disk == {}
+            assert await device.async_set_effect("Full moon")
+            if restart == "during_the_effect":
+                device, light = await start([0, 0, 0, 0], device._native_effect_id("Full moon"))
+                assert device.values["effect"] == "Full moon"
+                await light.async_turn_on()
+                assert device.packets == [protocol.old_switch_packet(True)]
+            await light.async_turn_off()
+            if restart == "after_off":
+                device, light = await start([0, 0, 0, 0], 0)
+            device.packets.clear()
+            await light.async_turn_on()
+            assert device.packets == [protocol.old_switch_packet(True), protocol.old_all_zone_packet([20, 40, 60, 80])]
+            assert disk["fluvalble.one.manual_settings"] == {"effect_mix": None}
+
+    asyncio.run(run())
+
+
+def test_leaving_an_effect_after_a_restart_returns_to_the_saved_mix():
+    async def run():
+        device = make_device(328, "classic")
+        device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb", last_error=None)
+        device.configure_manual_settings({"effect_mix": saved(device, [20, 40, 60, 80])}, AsyncMock())
+        device._async_send_packet = AsyncMock(return_value=True)
+        report(device, "classic", [0, 0, 0, 0], effect=1)
+        assert await device.async_stop_effect()
+        assert device._async_send_packet.await_args.args[0] == protocol.old_all_zone_packet([20, 40, 60, 80])
+        assert device.effect_off_mix is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "stored, now", [("AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:ff"), ("aa:bb:cc:dd:ee:ff", "AA:BB:CC:DD:EE:FF")]
+)
+def test_stored_colours_survive_a_change_of_letter_case_in_the_address(stored, now):
+    device = make_device(328, "classic")
+    device.address = stored
+    bank = saved(device, [20, 40, 60, 80])
+    levels = [20, 40, 60, 80]
+    device.configure_manual_settings({**bank, "effect_mix": bank}, AsyncMock())
+    device.address = now
+    assert device.has_last_manual_settings()
+    assert list(device._valid_bank(bank).values()) == levels
+    assert device.stored_bank(dict(zip(device.numbers(), levels)))["mac"] == "AA:BB:CC:DD:EE:FF"
+
+
+@pytest.mark.parametrize("mode", ["automatic", "manual"])
+def test_a_classic_effect_waits_for_the_mix_it_would_replace(mode):
+    """The light reports its mix in Manual mode only, and an effect clears it there."""
+
+    async def run():
+        device = make_device(328, "classic")
+        device.client = SimpleNamespace(command_write_uuid="00001001-0000-1000-8000-00805f9b34fb", last_error=None)
+        # Manual can have been selected without an answer from the light.
+        device.values["mode"] = mode
+        device._classic_reported_mode = "automatic"
+        device._async_send_packet = AsyncMock(
+            side_effect=lambda packet, *, still_valid=None: still_valid is None or still_valid()
+        )
+        for _ in range(2):
+            assert not await device.async_set_effect("Full moon")
+            assert device.diagnostics["status"] == "manual_channels_unavailable"
+            assert device._async_send_packet.await_args.args[0] == protocol.old_mode_packet(0)
+
+        async def refresh(**_):
+            report(device, "classic", [20, 40, 60, 80], power=False)
+            return True
+
+        device.async_refresh_state = AsyncMock(side_effect=refresh)
+        device._async_send_packet.reset_mock()
+        assert await device.async_set_effect("Full moon")
+        # Power follows what the light reported in Manual, not the cached Automatic state.
+        assert [call.args[0] for call in device._async_send_packet.await_args_list] == [
+            protocol.old_mode_packet(0),
+            protocol.old_switch_packet(True),
+            protocol.old_weather_effect_packet(device._native_effect_id("Full moon")),
+        ]
+        assert device.values["led_on_off"] is True
+        assert list(device.effect_off_mix.values()) == [20, 40, 60, 80]
+
+    asyncio.run(run())
+
+
+def test_an_explicit_all_zero_request_also_forgets_the_stored_mix():
+    async def run():
+        disk = {}
+        with patch("custom_components.fluvalble.manual_settings.Store", fake_store(disk)):
+            device = make_device(328, "classic")
+            entry = SimpleNamespace(entry_id="one")
+            (await manual_settings.async_manual_settings_storage(None, entry))(device)
+            device.effect_off_mix = dict(zip(device.numbers(), [20, 40, 60, 80]))
+            report(device, "classic", [0] * 4, power=False)
+            assert disk["fluvalble.one.manual_settings"]["effect_mix"]["levels"] == [20, 40, 60, 80]
+            device._async_send_packet = AsyncMock()
+            assert await device.async_set_channels(dict.fromkeys(device.numbers(), 0))
+            device._async_send_packet.assert_not_awaited()
+            assert disk["fluvalble.one.manual_settings"]["effect_mix"] is None
 
     asyncio.run(run())

@@ -1,10 +1,11 @@
 # Hardware schedules
 
-Use Fluval Connect to program Auto, Professional, and supported weather
-schedules directly on the fixture. The light stores and runs its schedules
-independently of Home Assistant.
+The light stores and runs its Auto, Professional and timed-effect schedules
+independently of Home Assistant. Program them with Fluval Connect, with the
+[dashboard card](../README.md#edit-saved-schedule-times-and-colours), or with the
+experimental [Home Assistant actions](../README.md#write-whole-schedules-experimental).
 
-## Program a schedule
+## Program a schedule with Fluval Connect
 
 1. Allow Home Assistant's idle Bluetooth connection to expire without sending
    further commands. The active connection window is configurable from 30 to
