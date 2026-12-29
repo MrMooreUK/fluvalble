@@ -15,9 +15,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   native schedule preview with explicit stop, and named schedule storage.
 - An optional dashboard schedule card for these functions. The standard Home
   Assistant light popup is unchanged.
+- Optional background state refresh that reads each fixture's reported mode
+  after idle disconnects. The default interval is 60 seconds, configurable
+  from 30 to 3600 seconds, or 0 to disable. This is separate from keep-alive.
 
 ### Fixed
 
+- Recognize AquaSky 3.0 Wi-Fi advertisements that use FluvalConnect's
+  product-532 layout, so discovery and manual setup can identify those
+  fixtures.
+- On current FACEBD and SPP controllers, keep the channel sliders as stored
+  Manual settings and stop presenting that bank as live Auto or Professional
+  brightness and colour.
 - Read timed-weather weekdays Sunday first, matching FluvalConnect.
 - Synchronize MQTT fixture clocks after reconnect and live UTC-offset changes.
 - Preserve disabled classic night-shutoff blocks, accept whole SPP effect
